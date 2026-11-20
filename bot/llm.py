@@ -1,0 +1,2569 @@
+"""Gemini-powered comedy brain with instant template fallbacks."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import random
+import re
+import ssl
+import time
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import aiohttp
+import certifi
+
+logger = logging.getLogger(__name__)
+
+FALLBACK_ARTICLES = [
+    "СТ. 228 УК ЧАТА: Пиздёж в особо крупных",
+    "СТ. 148: Оскорбление чувств невыспавшихся",
+    "СТ. 404: Ненайденная совесть",
+    "СТ. 322: Проёб катки и доверия пацанов",
+    "СТ. 69: Кринж с отягчающими обстоятельствами",
+    "СТ. 1337: Имитация наличия личной жизни",
+    "СТ. 101: Повторное «я уже в такси» лёжа в трусах",
+    "СТ. 112: Незаконный оборот тупых голосовух на 5 минут",
+    "СТ. 159: Кидалово с походом в зал с 2021 года",
+    "СТ. 205: Вброс хуйни без предупреждения санитаров",
+    "СТ. 213: Злостное кидание тиктоков в 3 часа ночи",
+    "СТ. 272: Попытка показаться умным в чате дебилов",
+    "СТ. 282: Разжигание голода фотками шаурмы",
+    "СТ. 307: Слив с пьянки под предлогом «у меня кот заболел»",
+    "СТ. 319: Превышение допустимой дозы духоты на квадратный метр",
+    "СТ. 330: Переобувание в прыжке с двойным тулупом",
+    "СТ. 418: Нарушение конвенции о запрете слова «кста»",
+    "СТ. 420: Хроническая амнезия на долги в 200 рублей",
+    "СТ. 500: Игнор братвы при статусе «печатает...» 10 минут",
+    "СТ. 502: Критический отвал мозга при попытке пошутить",
+    "СТ. 666: Сделка с диваном против здравого смысла",
+    "СТ. 777: Неоправданный оптимизм перед понедельником",
+    "СТ. 808: Пердёж в микрофон под видом важной мысли",
+    "СТ. 911: Экстренный побег из чата после собственного вброса",
+    "СТ. 999: Пожизненное звание главного подозреваемого",
+    "СТ. 1001: Написание полотна текста, которое никто не прочтёт",
+    "СТ. 1111: Попытка доказать что окрошка на квасе лучше",
+    "СТ. 1488: Незаконное ношение статуса «ща буду»",
+    "СТ. 1984: Тотальный контроль над чужими деньгами без своих",
+    "СТ. 2077: Кибер-пиздабольство с элементами фантастики",
+]
+
+FALLBACK_TITLES = [
+    "Главный пиздабол",
+    "Диванный генерал",
+    "Клоун чата",
+    "Ветеран отмазок",
+    "Кринж-амбассадор",
+    "Мастер сливов",
+    "Мистер проёб",
+    "Терпила чата",
+    "Пассажир дурки",
+    "Игнор-машина",
+    "Щи кислые",
+    "Должник за шаву",
+    "Секта «завтра»",
+    "Агент 007 отмаз",
+    "Король войсов",
+    "Чел из 3 ночи",
+    "Тупые вопросы",
+    "Премия Дарвина",
+    "Не беспокоить",
+    "Кандидат в бан",
+    "Штатный душнила",
+    "Сигма с Алика",
+    "Мозговой слизень",
+    "Ждун зарплаты",
+    "Нихуянеделатель",
+    "Чел-анекдот",
+    "Спонсор мемов",
+    "Инфоцыган чата",
+    "Мастер нытья",
+    "Легенда подъезда",
+]
+
+FALLBACK_BS_TRANSLATIONS = [
+    "Перевожу на человеческий: я сам не ебу что несу, но пальцы сами по клавиатуре стучат.",
+    "Если без воды: мне тупо лень надевать штаны, поэтому я сейчас придумаю трагедию.",
+    "На нормальном языке: я проебался, но виноваты звёзды, пробки и магнитные бури.",
+    "Короче, перевод такой: денег нет, настроения нет, и вообще отъебитесь.",
+    "Расшифровка: я уже лежу в трусах с дошиком, какой нахуй гулять.",
+    "Перевод: звучит как план Илона Маска, но на деле я забью хуй через 4 минуты.",
+    "На языке фактов: я хочу выебнуться, но пруфов нет, просто поверьте мне на слово, пацаны.",
+    "Если убрать пафос: я проснулся 5 минут назад с лицом подушки и теперь строю из себя занятого.",
+    "Суть высера: мне скучно на работе/паре, поэтому я решил закинуть хуйню и посмотреть кто сгорит.",
+    "Истинный смысл: «через 15 минут буду» означает «я только сейчас понял, что сегодня вообще куда-то надо».",
+    "Перевожу: я это прочитал ещё 3 часа назад, но делал вид что спасаю мир, чтобы не отвечать.",
+    "Без пиздежа: я сам в ахуе от того что сейчас написал, не спрашивайте.",
+    "Краткий смысл: аргументы кончились ещё вчера, поэтому перехожу на тяжёлую шизофрению.",
+    "Реальный перевод: я вам эту сотку не верну, но давайте останемся хорошими знакомыми.",
+    "Расшифровка: я вообще не шарю о чём вы спорите, но вставить свои 5 копеек — святое.",
+    "На человеческом: «у меня дела» = я три часа подряд смотрю рилсы с котами и деградирую.",
+    "Перевод с балабольского: я пообещал это чисто под пивом, на трезвую голову я в ахуе.",
+    "Если честно: мне вообще похуй, но надо же показать что я участвую в жизни общества.",
+    "По факту: спасите меня от моих же тупых решений, я опять наворотил хуйни.",
+    "Перевожу на русский: я сейчас напущу тумана, а завтра скажу что вы всё не так поняли.",
+    "Расшифровка: я просто хотел похвастаться, а получился кринж на весь район.",
+    "Истинный посыл: я не душнила, просто у меня сегодня никто не спросил как дела, вот и бешусь.",
+    "Перевод: «надо подумать» = абсолютно точно нет, но я ссу сказать это в лицо.",
+    "Без цензуры: я въебал все деньги в хуйню и теперь ищу моральную поддержку в чате.",
+    "На языке здравого смысла: пора забирать у этого гражданина телефон до утра.",
+]
+
+
+@dataclass
+class CourtAnalysis:
+    article: str
+    accusation: str
+    shame_title: str
+
+
+@dataclass
+class PolygraphResult:
+    lie_percent: int
+    verdict: str
+
+
+@dataclass
+class PsychNote:
+    diagnosis: str
+    recipe: str
+
+
+@dataclass
+class FightResult:
+    winner_name: str
+    loser_name: str
+    score: str
+    commentary: str
+
+
+@dataclass
+class NewspaperContent:
+    hero_name: str
+    headline: str
+    summary: str
+    quote: str
+
+
+@dataclass
+class ResumeData:
+    salary: str
+    experience: str
+    skills: str
+    fired_reason: str
+
+
+def mock_parrot_text(text: str) -> str:
+    """Alternating-case mocking parrot transform."""
+    out = []
+    upper = False
+    for ch in text[:180]:
+        if ch.isalpha():
+            out.append(ch.upper() if upper else ch.lower())
+            upper = not upper
+        else:
+            out.append(ch)
+    suffix = random.choice(
+        [
+            " 🤡 пук-пук",
+            " 🦜 *клоунские звуки*",
+            " 🤡 я всё сказал, пацаны",
+            " 💩 *записано в уголовное дело*",
+        ]
+    )
+    return "".join(out) + suffix
+
+
+def _extract_json(raw: str) -> dict[str, Any]:
+    raw = raw.strip()
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not match:
+        raise ValueError("No JSON object found in model output")
+    return json.loads(match.group(0))
+
+
+def _as_text(val: Any) -> str:
+    """Convert model string or nested lists/dicts into clean readable text without Python reprs."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        lines: list[str] = []
+        for item in val:
+            if isinstance(item, dict):
+                nom = item.get("nominations") or item.get("nomination") or item.get("title") or ""
+                win = item.get("winner") or item.get("name") or ""
+                rsn = item.get("reason") or item.get("text") or ""
+                if nom or win or rsn:
+                    part = f"{nom}: {win}".strip(": ")
+                    if rsn:
+                        part = f"{part} — {rsn}" if part else str(rsn)
+                    lines.append(part)
+                else:
+                    lines.append(", ".join(f"{k}: {_as_text(v)}" for k, v in item.items()))
+            else:
+                lines.append(_as_text(item))
+        return "\n".join(line for line in lines if line)
+    if isinstance(val, dict):
+        return "\n".join(f"{k}: {_as_text(v)}" for k, v in val.items())
+    return str(val).strip()
+
+
+class TribunalBrain:
+    """Generates court accusations, BS translations, and polygraph roasts."""
+
+    FALLBACK_MODELS = (
+        "gemini-3.1-flash-lite-preview",
+        "gemini-flash-lite-latest",
+        "gemma-4-31b-it",
+    )
+    GROQ_FALLBACK_MODELS = ("openai/gpt-oss-120b",)
+    OPENROUTER_FALLBACK_MODELS = (
+        "nvidia/nemotron-3.5-lightning:free",
+        "baidu/ernie-5.5-flash-preview:free",
+        "inclusionai/ling-3.2-flash:free",
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "qwen/qwen3.7-flash",
+    )
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-3-flash-preview",
+        proxy: str = "",
+        groq_api_key: str = "",
+        groq_model: str = "qwen/qwen3.8-27b",
+        openrouter_api_key: str = "",
+        openrouter_model: str = "nvidia/nemotron-3.5-lightning:free",
+    ) -> None:
+        self.api_keys: list[str] = [k.strip() for k in api_key.split(",") if k.strip()]
+        self.api_key = self.api_keys[0] if self.api_keys else ""
+        self._gemini_idx: int = 0
+        self.model = model
+        self.proxy = proxy or None
+        self.groq_api_keys: list[str] = [k.strip() for k in groq_api_key.split(",") if k.strip()]
+        self.groq_api_key = self.groq_api_keys[0] if self.groq_api_keys else ""
+        self._groq_idx: int = 0
+        self.groq_model = groq_model
+        self.openrouter_api_key = openrouter_api_key
+        self.openrouter_model = openrouter_model or "nvidia/nemotron-3.5-lightning:free"
+        self.started_at: float = time.time()
+        self.model_stats: dict[str, dict[str, Any]] = {}
+        self._model_cooldowns: dict[str, float] = {}
+        self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=15, connect=5)
+            connector = aiohttp.TCPConnector(ssl=self._ssl_ctx, limit=30, keepalive_timeout=60)
+            self._session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+        return self._session
+
+    def _is_cooled_down(self, model_name: str) -> bool:
+        until = self._model_cooldowns.get(model_name, 0.0)
+        if until <= 0.0:
+            return False
+        if time.monotonic() >= until:
+            self._model_cooldowns.pop(model_name, None)
+            return False
+        return True
+
+    def _record_ok(self, model_name: str) -> None:
+        self._model_cooldowns.pop(model_name, None)
+        st = self.model_stats.setdefault(
+            model_name, {"ok": 0, "err": 0, "last_ok": 0.0, "last_err": 0.0, "last_msg": ""}
+        )
+        st["ok"] = int(st["ok"]) + 1
+        st["last_ok"] = time.time()
+
+    def _record_err(self, model_name: str, msg: str) -> None:
+        if any(code in msg for code in ("429", "404", "Too Many")):
+            self._model_cooldowns[model_name] = time.monotonic() + 60.0
+        st = self.model_stats.setdefault(
+            model_name, {"ok": 0, "err": 0, "last_ok": 0.0, "last_err": 0.0, "last_msg": ""}
+        )
+        st["err"] = int(st["err"]) + 1
+        st["last_err"] = time.time()
+        st["last_msg"] = msg[:120]
+
+    def get_status_report(self) -> dict[str, Any]:
+        gemini_models = self._model_chain() if self.api_key else []
+        groq_models = (
+            [self.groq_model] + [m for m in self.GROQ_FALLBACK_MODELS if m != self.groq_model]
+            if self.groq_api_key
+            else []
+        )
+        openrouter_models = self._openrouter_chain() if self.openrouter_api_key else []
+        return {
+            "uptime_sec": int(time.time() - self.started_at),
+            "gemini_configured": bool(self.api_keys),
+            "gemini_keys_count": len(self.api_keys),
+            "groq_configured": bool(self.groq_api_keys),
+            "groq_keys_count": len(self.groq_api_keys),
+            "openrouter_configured": bool(self.openrouter_api_key),
+            "gemini_models": gemini_models,
+            "groq_models": groq_models,
+            "openrouter_models": openrouter_models,
+            "stats": self.model_stats,
+        }
+
+    async def ping_models(self) -> list[tuple[str, bool, str]]:
+        """Run a tiny live check on primary Gemini and Groq models."""
+        results: list[tuple[str, bool, str]] = []
+        timeout = aiohttp.ClientTimeout(total=15)
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            ping_sys = "Return only valid JSON."
+            ping_usr = 'Return strictly JSON: {"ok": true}'
+            if self.api_key:
+                for m in self._model_chain():
+                    try:
+                        await self._call_single_model(session, m, ping_sys, ping_usr)
+                        self._record_ok(m)
+                        results.append((m, True, "OK"))
+                        break
+                    except Exception as exc:
+                        self._record_err(m, str(exc))
+                        tag = "429 (лимит)" if "429" in str(exc) else str(exc)[:60]
+                        results.append((m, False, tag))
+            if self.groq_api_key:
+                groq_chain = [self.groq_model] + [
+                    m for m in self.GROQ_FALLBACK_MODELS if m != self.groq_model
+                ]
+                for gm in groq_chain:
+                    try:
+                        await self._call_groq_model(session, gm, ping_sys, ping_usr)
+                        self._record_ok(gm)
+                        results.append((gm, True, "OK"))
+                        break
+                    except Exception as exc:
+                        self._record_err(gm, str(exc))
+                        tag = "429 (лимит)" if "429" in str(exc) else str(exc)[:60]
+                        results.append((gm, False, tag))
+            if self.openrouter_api_key:
+                for m in self._openrouter_chain():
+                    try:
+                        await self._call_openrouter_model(session, m, ping_sys, ping_usr)
+                        self._record_ok(m)
+                        results.append((m, True, "OK"))
+                        break
+                    except Exception as exc:
+                        self._record_err(m, str(exc))
+                        tag = "429 (лимит)" if "429" in str(exc) else str(exc)[:60]
+                        results.append((m, False, tag))
+        return results
+
+    def _model_chain(self) -> list[str]:
+        chain = [self.model]
+        for m in self.FALLBACK_MODELS:
+            if m not in chain:
+                chain.append(m)
+        return chain
+
+    def _gemini_key_order(self) -> list[tuple[int, str]]:
+        keys = self.api_keys or ([self.api_key] if self.api_key else [])
+        n = len(keys)
+        return [((self._gemini_idx + i) % n, keys[(self._gemini_idx + i) % n]) for i in range(n)]
+
+    async def _call_single_model(
+        self, session: aiohttp.ClientSession, model_name: str, system_prompt: str, user_prompt: str
+    ) -> dict[str, Any]:
+        if model_name.startswith("gemma-"):
+            payload: dict[str, Any] = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": f"{system_prompt}\n\n{user_prompt}"}],
+                    }
+                ],
+                "generationConfig": {"temperature": 1.0, "maxOutputTokens": 800},
+            }
+        else:
+            gen_cfg: dict[str, Any] = {
+                "temperature": 1.0,
+                "maxOutputTokens": 1500,
+                "responseMimeType": "application/json",
+            }
+            if "3" in model_name or "2.5" in model_name:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            payload = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": gen_cfg,
+                "safetySettings": [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                ],
+            }
+
+        last_err: Optional[Exception] = None
+        key_order = self._gemini_key_order()
+        n = len(key_order)
+        for idx, gkey in key_order:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key={gkey}"
+            )
+            async with session.post(url, json=payload, proxy=self.proxy) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    last_err = RuntimeError(f"Gemini ({model_name}) HTTP {resp.status}: {body[:200]}")
+                    continue
+                data = await resp.json()
+                self._gemini_idx = (idx + 1) % max(1, n)
+                raw = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                return _extract_json(raw)
+        assert last_err is not None
+        raise last_err
+
+    async def _call_groq_model(
+        self, session: aiohttp.ClientSession, model_name: str, system_prompt: str, user_prompt: str
+    ) -> dict[str, Any]:
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 1.0,
+            "max_tokens": 1200,
+        }
+        last_err: Optional[Exception] = None
+        keys = self.groq_api_keys or ([self.groq_api_key] if self.groq_api_key else [])
+        n = len(keys)
+        for offset in range(n):
+            idx = (self._groq_idx + offset) % n
+            headers = {"Authorization": f"Bearer {keys[idx]}"}
+            async with session.post(url, headers=headers, json=payload) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    last_err = RuntimeError(f"Groq ({model_name}) HTTP {resp.status}: {body[:200]}")
+                    continue
+                data = await resp.json()
+                self._groq_idx = (idx + 1) % n
+                raw = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                return _extract_json(raw)
+        assert last_err is not None
+        raise last_err
+
+    async def transcribe_audio_groq(
+        self, audio_bytes: bytes, filename: str = "voice.ogg", language: str = "ru"
+    ) -> str:
+        """Transcribe voice/video note audio via Groq Whisper (whisper-large-v3-turbo)."""
+        keys = self.groq_api_keys or ([self.groq_api_key] if self.groq_api_key else [])
+        if not keys:
+            raise RuntimeError("GROQ_API_KEY is not configured")
+        url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        timeout = aiohttp.ClientTimeout(total=45)
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        last_err: Optional[Exception] = None
+        n = len(keys)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            for offset in range(n):
+                idx = (self._groq_idx + offset) % n
+                headers = {"Authorization": f"Bearer {keys[idx]}"}
+                form = aiohttp.FormData()
+                form.add_field("model", "whisper-large-v3-turbo")
+                form.add_field("language", language)
+                form.add_field("response_format", "json")
+                form.add_field("file", audio_bytes, filename=filename)
+                async with session.post(url, headers=headers, data=form) as resp:
+                    if resp.status >= 400:
+                        body = await resp.text()
+                        last_err = RuntimeError(f"Groq Whisper HTTP {resp.status}: {body[:200]}")
+                        continue
+                    data = await resp.json()
+                    self._groq_idx = (idx + 1) % n
+                    return str(data.get("text") or "").strip()
+        assert last_err is not None
+        raise last_err
+
+    async def roast_voice_transcript(self, author_name: str, transcript: str) -> str:
+        system_prompt = (
+            "Ты — язвительный, но смешной комментатор в дружеском Telegram-чате. "
+            "Тебе дали расшифровку голосового сообщения/кружка. Выдай 1–2 коротких угарных предложения комментария "
+            "строго по сути того, что человек наговорил.\n"
+            'Верни строго JSON: {"comment": "..."}'
+        )
+        user_prompt = f"Автор: {author_name}\nРасшифровка: \"{transcript[:1200]}\""
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            c = _as_text(data.get("comment"))
+            if c:
+                return c
+        except Exception as exc:
+            logger.warning("Voice roast fallback used: %s", exc)
+        return "Можно было написать это в три слова, но мы, конечно, послушаем подкаст."
+
+    def _openrouter_chain(self) -> list[str]:
+        chain = [self.openrouter_model] if self.openrouter_model else []
+        for m in self.OPENROUTER_FALLBACK_MODELS:
+            if m not in chain:
+                chain.append(m)
+        return chain
+
+    async def _call_openrouter_model(
+        self, session: aiohttp.ClientSession, model_name: str, system_prompt: str, user_prompt: str
+    ) -> dict[str, Any]:
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 1.0,
+            "max_tokens": 1500,
+        }
+        async with session.post(url, headers=headers, json=payload) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"OpenRouter ({model_name}) HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+
+        raw = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        return _extract_json(raw)
+
+    async def transcribe_audio_groq(
+        self, audio_bytes: bytes, filename: str = "voice.ogg", language: str = "ru"
+    ) -> str:
+        """Transcribe voice/video note audio via Groq Whisper (whisper-large-v3-turbo)."""
+        keys = self.groq_api_keys or ([self.groq_api_key] if self.groq_api_key else [])
+        if not keys:
+            raise RuntimeError("GROQ_API_KEY is not configured")
+        url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        timeout = aiohttp.ClientTimeout(total=45)
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        last_err: Optional[Exception] = None
+        n = len(keys)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            for offset in range(n):
+                idx = (self._groq_idx + offset) % n
+                headers = {"Authorization": f"Bearer {keys[idx]}"}
+                form = aiohttp.FormData()
+                form.add_field("model", "whisper-large-v3-turbo")
+                form.add_field("language", language)
+                form.add_field("response_format", "json")
+                form.add_field("file", audio_bytes, filename=filename)
+                async with session.post(url, headers=headers, data=form) as resp:
+                    if resp.status >= 400:
+                        body = await resp.text()
+                        last_err = RuntimeError(f"Groq Whisper HTTP {resp.status}: {body[:200]}")
+                        continue
+                    data = await resp.json()
+                    self._groq_idx = (idx + 1) % n
+                    return str(data.get("text") or "").strip()
+        assert last_err is not None
+        raise last_err
+
+    async def roast_voice_transcript(self, author_name: str, transcript: str) -> str:
+        system_prompt = (
+            "Ты — язвительный, но смешной комментатор в дружеском Telegram-чате. "
+            "Тебе дали расшифровку голосового сообщения/кружка. Выдай 1–2 коротких угарных предложения комментария "
+            "строго по сути того, что человек наговорил.\n"
+            'Верни строго JSON: {"comment": "..."}'
+        )
+        user_prompt = f"Автор: {author_name}\nРасшифровка: \"{transcript[:1200]}\""
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            c = _as_text(data.get("comment"))
+            if c:
+                return c
+        except Exception as exc:
+            logger.warning("Voice roast fallback used: %s", exc)
+        return "Можно было написать это в три слова, но мы, конечно, послушаем подкаст."
+
+    _GLOBAL_STYLE_RULE = (
+        "\n\nОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ДЛЯ ВСЕХ ОТВЕТОВ:\n"
+        "1) ПОЛ: всегда определяй пол собеседника/участника по его имени, нику и окончаниям глаголов в его сообщениях "
+        "(например: «сделала», «материлась», «сказала» → женский род, обращайся в женском роде и не пиши «чувак/братан/чел/подсудимый»; "
+        "«сделал», «сказал» → мужской род; если пол неясен — пиши нейтрально без привязки к полу).\n"
+        "2) БЕЗ ЛЕВЫХ КЛИШЕ: не выдумывай случайные предметы и еду из ниоткуда (никакого майонеза, шаурмы, таро, доширака и т.п., "
+        "если этого не было в сообщении или контексте). Шути строго по сути реального текста и фактов.\n"
+        "3) БЕЗ РОЛЛОК, 18+ И РОМАНТИКИ: строго запрещены любые ролевые игры (рп/роллки, *действия в звёздочках*, *обнял*, *поцеловал*), "
+        "эротика/сексуальный контент/18+ и любовно-романтические темы, подкаты или флирт. Если собеседник пытается затянуть бота в роллку, 18+ или романтику — "
+        "коротко и жёстко отшей в саркастическом тоне без какого-либо отыгрыша."
+    )
+
+    async def _ask_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        if not self.api_key and not self.groq_api_key and not self.openrouter_api_key:
+            raise RuntimeError("No LLM API keys configured")
+        system_prompt = system_prompt + self._GLOBAL_STYLE_RULE
+
+        session = await self._get_session()
+        last_exc: Optional[Exception] = None
+
+        async def _run_pass(ignore_cooldown: bool = False) -> Optional[dict[str, Any]]:
+            nonlocal last_exc
+            if self.api_key:
+                for model_name in self._model_chain():
+                    if not ignore_cooldown and self._is_cooled_down(model_name):
+                        continue
+                    try:
+                        res = await self._call_single_model(
+                            session, model_name, system_prompt, user_prompt
+                        )
+                        self._record_ok(model_name)
+                        return res
+                    except Exception as exc:
+                        last_exc = exc
+                        self._record_err(model_name, str(exc))
+                        logger.warning("Model %s failed, trying next: %s", model_name, exc)
+
+            if self.groq_api_key:
+                groq_chain = [self.groq_model] + [
+                    m for m in self.GROQ_FALLBACK_MODELS if m != self.groq_model
+                ]
+                for model_name in groq_chain:
+                    if not ignore_cooldown and self._is_cooled_down(model_name):
+                        continue
+                    try:
+                        res = await self._call_groq_model(
+                            session, model_name, system_prompt, user_prompt
+                        )
+                        self._record_ok(model_name)
+                        return res
+                    except Exception as exc:
+                        last_exc = exc
+                        self._record_err(model_name, str(exc))
+                        logger.warning("Groq model %s failed, trying next: %s", model_name, exc)
+
+            if self.openrouter_api_key:
+                for model_name in self._openrouter_chain():
+                    if not ignore_cooldown and self._is_cooled_down(model_name):
+                        continue
+                    try:
+                        res = await self._call_openrouter_model(
+                            session, model_name, system_prompt, user_prompt
+                        )
+                        self._record_ok(model_name)
+                        return res
+                    except Exception as exc:
+                        last_exc = exc
+                        self._record_err(model_name, str(exc))
+                        logger.warning("OpenRouter free model %s failed, trying next: %s", model_name, exc)
+            return None
+
+        res = await _run_pass(ignore_cooldown=False)
+        if res is not None:
+            return res
+        if last_exc is None:
+            res = await _run_pass(ignore_cooldown=True)
+            if res is not None:
+                return res
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def analyze_court_case(
+        self,
+        defendant_name: str,
+        target_text: str,
+        context_messages: list[dict[str, str]],
+        old_quotes: list[str],
+    ) -> CourtAnalysis:
+        context_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-6:]
+        )
+        quotes_block = (
+            "\n".join(f'- "{q}"' for q in old_quotes)
+            if old_quotes
+            else "Пока без архивного компромата."
+        )
+
+        system_prompt = (
+            "Ты — поехавший, язвительный, но дико смешной судья-прокурор в дружеском Telegram-чате. "
+            "Твоя задача — разнести подсудимого за конкретное сообщение, но по-доброму угарно, как в компании кентов: "
+            "с чёрным юмором, сарказмом и без душных лекций. Разрешён живой разговорный мат в меру, если в тему. "
+            "Никаких дисклеймеров и морали. Пиши коротко и хлёстко. Не приплетай клише вроде шаурмы или таро.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "article": выдуманная смешная статья УК чата СТРОГО по теме сообщения (до 50 символов, например "СТ. 228: Пиздёж не по делу")\n'
+            '- "accusation": 2–3 коротких угарных предложения обвинения СТРОГО по сути самого сообщения, за которое судят (не приписывай человеку враньё, если он не врал); прошлые сообщения используй только если они напрямую связаны\n'
+            '- "shame_title": короткое смешное погоняло/тег СТРОГО до 16 символов по теме (1–2 слова, например "Мастер отмазок", "Пиздабол")'
+        )
+        user_prompt = (
+            f"Подсудимый: {defendant_name}\n"
+            f"Сообщение, за которое судят: \"{target_text}\"\n\n"
+            f"Недавние сообщения ТОЛЬКО подсудимого:\n{context_block}\n\n"
+            f"Прошлые цитаты подсудимого из архива:\n{quotes_block}"
+        )
+
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            article = str(data.get("article") or random.choice(FALLBACK_ARTICLES))[:60]
+            accusation = str(data.get("accusation") or "").strip()
+            shame_title = str(data.get("shame_title") or random.choice(FALLBACK_TITLES)).strip()[:16]
+            if not accusation:
+                raise ValueError("Empty accusation")
+            return CourtAnalysis(
+                article=article, accusation=accusation, shame_title=shame_title
+            )
+        except Exception as exc:
+            logger.warning("Gemini court fallback used: %s", exc)
+            quote_note = (
+                f' А ведь раньше этот же персонаж заявлял: «{old_quotes[0]}»!'
+                if old_quotes
+                else ""
+            )
+            return CourtAnalysis(
+                article=random.choice(FALLBACK_ARTICLES),
+                accusation=(
+                    f"Гражданин {defendant_name} на голубом глазу выдал базу: «{target_text[:120]}». "
+                    f"Суд усматривает тут явный состав пиздежа и попытку наебать пацанов.{quote_note}"
+                ),
+                shame_title=random.choice(FALLBACK_TITLES),
+            )
+
+    async def translate_bs(
+        self,
+        author_name: str,
+        text: str,
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        context_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — «Переводчик с пиздабольского на человеческий» в дружеском чате. "
+            "Бери сообщение человека и жестко, саркастично, но очень смешно расшифровывай, "
+            "что он НА САМОМ ДЕЛЕ имел в виду (лень, слив, понт, нытьё, враньё). "
+            "1–2 коротких предложения, разговорный стиль, можно с лёгким матом для сочности.\n"
+            'Верни строго JSON: {"translation": "..."}'
+        )
+        user_prompt = (
+            f"Автор: {author_name}\n"
+            f"Сообщение: \"{text}\"\n\n"
+            f"Контекст чата:\n{context_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            tr = str(data.get("translation") or "").strip()
+            if not tr:
+                raise ValueError("Empty translation")
+            return tr
+        except Exception as exc:
+            logger.warning("Gemini BS-translator fallback used: %s", exc)
+            return random.choice(FALLBACK_BS_TRANSLATIONS)
+
+    async def analyze_polygraph(
+        self,
+        author_name: str,
+        text: str,
+        context_messages: list[dict[str, str]],
+    ) -> PolygraphResult:
+        context_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — детектор лжи (полиграф) в дружеском чате. Оцени, насколько человек пиздит или оправдывается. "
+            "Придумай процент лжи (обычно от 65 до 100, но если чел написал очевидную базу — можно 5-20%) "
+            "и короткий угарный вердикт на 1–2 предложения в стиле криминальной экспертизы.\n"
+            'Верни строго JSON: {"lie_percent": 88, "verdict": "..."}'
+        )
+        user_prompt = (
+            f"Подозреваемый: {author_name}\n"
+            f"Заявление: \"{text}\"\n\n"
+            f"Контекст:\n{context_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            pct = int(data.get("lie_percent", random.randint(72, 99)))
+            pct = max(0, min(100, pct))
+            verdict = str(data.get("verdict") or "").strip()
+            if not verdict:
+                raise ValueError("Empty polygraph verdict")
+            return PolygraphResult(lie_percent=pct, verdict=verdict)
+        except Exception as exc:
+            logger.warning("Gemini polygraph fallback used: %s", exc)
+            pct = random.randint(74, 99)
+            return PolygraphResult(
+                lie_percent=pct,
+                verdict=(
+                    f"Пульс {author_name} зашкаливает, датчики дымятся. "
+                    f"Экспертиза уверена: тут налицо классическая попытка съехать на дурачка."
+                ),
+            )
+
+    async def detect_flipflop(
+        self,
+        author_name: str,
+        current_text: str,
+        archive_quotes: list[str],
+    ) -> str:
+        if not archive_quotes:
+            return (
+                f"Архив на {author_name} пока пустоват — видимо, недавно в чате или вовремя заметает следы. "
+                f"Но мы всё записываем!"
+            )
+
+        archive_block = "\n".join(f'- "{q}"' for q in archive_quotes[:25])
+        system_prompt = (
+            "Ты — злопамятный детектор переобувания в дружеском чате. "
+            "Тебе дают текущее заявление человека и его прошлые сообщения из чата. "
+            "Найди самую смешную несостыковку, лицемерие или переобувание в воздухе и ткни его носом "
+            "(обязательно процитируй его старую фразу!). Если прямого противоречия нет — всё равно "
+            "язвительно притяни за уши одну из его прошлых фраз, как будто он переобулся. "
+            "Пиши 2 коротких угарных предложения.\n"
+            'Верни строго JSON: {"roast": "..."}'
+        )
+        user_prompt = (
+            f"Подозреваемый: {author_name}\n"
+            f"Сейчас заявил: \"{current_text}\"\n\n"
+            f"Его прошлые сообщения из архива:\n{archive_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            roast = str(data.get("roast") or "").strip()
+            if not roast:
+                raise ValueError("Empty flipflop roast")
+            return roast
+        except Exception as exc:
+            logger.warning("Flipflop fallback used: %s", exc)
+            old = random.choice(archive_quotes)
+            return (
+                f"Фиксируем переобувание в прыжке! Раньше {author_name} заявлял: «{old}», "
+                f"а теперь уже переобулся в «{current_text[:90]}»."
+            )
+
+    async def analyze_psych_note(
+        self,
+        author_name: str,
+        text: str,
+        context_messages: list[dict[str, str]],
+    ) -> PsychNote:
+        context_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — поехавший главврач психушки в дружеском чате. "
+            "Прочитай сообщение пациента и выпиши ему максимально угарный, абсурдный психиатрический диагноз "
+            "и смешной рецепт лечения.\n"
+            "Верни строго JSON:\n"
+            '- "diagnosis": короткий диагноз (до 90 символов)\n'
+            '- "recipe": смешной рецепт/назначение (до 120 символов)'
+        )
+        user_prompt = (
+            f"Пациент: {author_name}\n"
+            f"Симптом (сообщение): \"{text}\"\n\n"
+            f"Обстановка в палате:\n{context_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            diag = str(data.get("diagnosis") or "").strip()[:160]
+            rec = str(data.get("recipe") or "").strip()[:200]
+            if not diag or not rec:
+                raise ValueError("Empty psych note")
+            return PsychNote(diagnosis=diag, recipe=rec)
+        except Exception as exc:
+            logger.warning("Psych note fallback used: %s", exc)
+            return PsychNote(
+                diagnosis="Острая шизофазия с осложнением на клавиатуру",
+                recipe="Потрогать траву 2 раза в день, запрет на отправку сообщений после 00:00.",
+            )
+
+    async def commentate_fight(
+        self,
+        context_messages: list[dict[str, object]],
+    ) -> FightResult:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-15:]
+        )
+        system_prompt = (
+            "Ты — дико эмоциональный комментатор UFC в дружеском Telegram-чате. "
+            "Прочитай последние сообщения и разбери срач/перепалку между участниками как бой в октагоне: "
+            "кто нанёс лучший удар/подъёб, кто поплыл и слился. Выбери победителя и проигравшего из тех, кто реально писал.\n"
+            "Верни строго JSON:\n"
+            '- "winner_name": точный @username или имя победителя из переписки\n'
+            '- "loser_name": точный @username или имя проигравшего из переписки\n'
+            '- "score": счёт раунда (например "10:8")\n'
+            '- "commentary": 3–4 коротких огненных предложения в стиле комментатора ММА'
+        )
+        user_prompt = f"Последние сообщения в октагоне:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            winner = str(data.get("winner_name") or "").strip()
+            loser = str(data.get("loser_name") or "").strip()
+            score = str(data.get("score") or "10:9").strip()[:16]
+            comm = str(data.get("commentary") or "").strip()
+            if not comm or not winner or not loser:
+                raise ValueError("Empty fight result")
+            return FightResult(
+                winner_name=winner, loser_name=loser, score=score, commentary=comm
+            )
+        except Exception as exc:
+            logger.warning("Fight fallback used: %s", exc)
+            speakers = []
+            for m in reversed(context_messages):
+                u = str(m["username"])
+                if u not in speakers:
+                    speakers.append(u)
+            w = speakers[0] if speakers else "Чат"
+            l = speakers[1] if len(speakers) > 1 else w
+            return FightResult(
+                winner_name=w,
+                loser_name=l,
+                score="10:8",
+                commentary=(
+                    f"Мощнейший размен в центре октагона! {w} заходит с козырей, "
+                    f"а {l} пытается отбиваться в глухой защите, но судьи отдают раунд {w}!"
+                ),
+            )
+
+    async def _ask_vision_json(
+        self, prompt: str, image_bytes: bytes, mime_type: str = "image/jpeg"
+    ) -> dict[str, Any]:
+        """Call Gemini Vision REST API with model fallback and return parsed JSON."""
+        if not self.api_key:
+            return {}
+        prompt = prompt + self._GLOBAL_STYLE_RULE
+        b64_img = base64.b64encode(image_bytes).decode("ascii")
+        timeout = aiohttp.ClientTimeout(total=30)
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            for model_name in [m for m in self._model_chain() if m.startswith("gemini-")]:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{model_name}:generateContent?key={self.api_key}"
+                )
+                gen_cfg: dict[str, Any] = {
+                    "temperature": 1.0,
+                    "maxOutputTokens": 1200,
+                    "responseMimeType": "application/json",
+                }
+                if "3" in model_name or "2.5" in model_name:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                payload = {
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {"text": prompt},
+                                {
+                                    "inline_data": {
+                                        "mime_type": mime_type,
+                                        "data": b64_img,
+                                    }
+                                },
+                            ],
+                        }
+                    ],
+                    "generationConfig": gen_cfg,
+                    "safetySettings": [
+                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                    ],
+                }
+                try:
+                    async with session.post(url, json=payload, proxy=self.proxy) as resp:
+                        if resp.status >= 400:
+                            continue
+                        data = await resp.json()
+                    raw = (
+                        data.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                    )
+                    parsed = _extract_json(raw)
+                    if parsed:
+                        return parsed
+                except Exception as exc:
+                    logger.warning("Vision model %s failed: %s", model_name, exc)
+        return {}
+
+    async def roast_avatar(self, author_name: str, avatar_bytes: bytes) -> str:
+        """Use Gemini Vision to roast a user's profile picture."""
+        prompt = (
+            f"Перед тобой аватарка участника чата {author_name}. "
+            "Рассмотри детали картинки и жёстко, саркастично, но очень смешно прожарь её "
+            "(2–3 коротких предложения в духе стёба друзей в чате, можно с лёгким матом). "
+            'Верни строго JSON: {"roast": "..."}'
+        )
+        parsed = await self._ask_vision_json(prompt, avatar_bytes, mime_type="image/jpeg")
+        roast = _as_text(parsed.get("roast"))
+        if roast:
+            return roast
+        return (
+            f"Судя по этой аве, {author_name} уже третий год обещает себе начать новую жизнь с понедельника, "
+            f"но пока хватает сил только на рилсы в 3 ночи."
+        )
+
+    async def roast_photo(
+        self,
+        author_name: str,
+        image_bytes: bytes,
+        caption: str,
+        user_question: str,
+        context_messages: list[dict[str, str]],
+        mime_type: str = "image/jpeg",
+    ) -> str:
+        """Analyze and roast any photo/screenshot sent in the chat with context."""
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-15:]
+        ) or "В чате пока тишина."
+        extra = []
+        if caption:
+            extra.append(f"Подпись к фото: «{caption}»")
+        if user_question:
+            extra.append(f"Комментарий/вопрос к разбору: «{user_question}»")
+        extra_block = "\n".join(extra) or "Без подписи."
+        prompt = (
+            f"Ты — циничный комментатор в дружеском Telegram-чате. Участник {author_name} скинул картинку или скриншот.\n"
+            "Внимательно рассмотри детали на изображении (текст на скрине, лица, фон, обстановку) и выдай жёсткий, "
+            "смешной и меткий разбор (2–4 коротких предложения, можно с лёгким матом), привязываясь к деталям фото и контексту чата.\n"
+            f"{extra_block}\n\n"
+            f"Недавний контекст чата:\n{chat_block}\n\n"
+            'Верни строго JSON: {"roast": "..."}'
+        )
+        parsed = await self._ask_vision_json(prompt, image_bytes, mime_type=mime_type)
+        roast = _as_text(parsed.get("roast"))
+        if roast:
+            return roast
+        return (
+            f"Даже нейронка отказалась подробно комментировать этот шедевр от {author_name} — "
+            f"слишком мощный контент для одного кадра."
+        )
+
+    async def generate_newspaper_content(
+        self, context_messages: list[dict[str, str]]
+    ) -> NewspaperContent:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        )
+        system_prompt = (
+            "Ты — главный редактор жёлтой криминальной газеты чата «ВЕЧЕРНИЙ ПИЗДЁЖ». "
+            "Прочитай последние сообщения и сделай сенсационный, угарный выпуск дня.\n"
+            "Верни строго JSON:\n"
+            '- "hero_name": @username или имя главного виновника/героя дня из переписки\n'
+            '- "headline": громкий короткий заголовок жёлтой прессы (до 55 символов)\n'
+            '- "summary": 3–4 коротких предложения сенсационной хроники по событиям в чате\n'
+            '- "quote": самая смешная или тупая фраза из переписки (до 100 символов)'
+        )
+        user_prompt = f"Сводка чата:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            hero = str(data.get("hero_name") or "").strip()
+            headline = str(data.get("headline") or "").strip()[:100]
+            summary = str(data.get("summary") or "").strip()[:500]
+            quote = str(data.get("quote") or "").strip()[:180]
+            if not hero or not headline or not summary:
+                raise ValueError("Empty newspaper")
+            return NewspaperContent(
+                hero_name=hero,
+                headline=headline,
+                summary=summary,
+                quote=quote or "Без комментариев, пацаны.",
+            )
+        except Exception as exc:
+            logger.warning("Newspaper fallback used: %s", exc)
+            last = context_messages[-1] if context_messages else {"username": "@chat", "text": "Тишина..."}
+            return NewspaperContent(
+                hero_name=str(last["username"]),
+                headline="ШОК: В ЧАТЕ ОПЯТЬ НИКТО НЕ РАБОТАЕТ",
+                summary=(
+                    f"По данным нашей редакции, {last['username']} и компания весь день "
+                    f"генерировали отборную дичь вместо полезных дел. Свидетели в ахуе, "
+                    f"суд готовит новые повестки."
+                ),
+                quote=str(last["text"])[:100],
+            )
+
+    async def generate_marriage_reason(
+        self, name1: str, name2: str, context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-10:]
+        )
+        system_prompt = (
+            "Ты — упоротая работница ЗАГСа в дружеском чате. "
+            "Придумай короткую (1–2 предложения, до 130 символов), дико смешную причину, "
+            "почему эти двое участников чата обязаны пожениться прямо сейчас.\n"
+            'Верни строго JSON: {"reason": "..."}'
+        )
+        user_prompt = (
+            f"Молодожёны: {name1} и {name2}\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            reason = str(data.get("reason") or "").strip()[:220]
+            if not reason:
+                raise ValueError("Empty marriage reason")
+            return reason
+        except Exception as exc:
+            logger.warning("Marriage fallback used: %s", exc)
+            return f"Ради совместной ипотеки на одну шаурму и чтобы наконец перестали сраться в чате."
+
+    async def generate_fake_dm(
+        self, name1: str, name2: str, context_messages: list[dict[str, str]]
+    ) -> list[tuple[int, str]]:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        )
+        scenarios = [
+            "тайный сговор или сплетня про кого-то из общего чата",
+            "неловкая попытка занять бабок или отмазаться от долга",
+            "кринжовый подкат или признание, о котором жалеют утром",
+            "паника из-за того, что случайно спалили скрин или переслали не туда",
+            "абсурдный спор или странный план на выходные, который нельзя палить в общем чате",
+            "жалоба друг другу на кого-то из чата и попытка придумать тупую отмазку",
+        ]
+        angle = random.choice(scenarios)
+        system_prompt = (
+            "Ты — генератор угарных, максимально правдоподобных слитых личных переписок в Telegram между двумя знакомыми из общего чата. "
+            f"Сделай короткий диалог (4–5 реплик) в таком ключе: {angle}. "
+            "Обязательно вплети живые детали, ники, мемы или темы из свежего контекста чата, если они там есть. "
+            "Пиши как реальные люди в телеге — коротко, с подколами, палевом и живым сленгом (до 85 символов на реплику). "
+            "СТРОГО ЗАПРЕЩЕНО приплетать шаблонные клише вроде шаурмы, таро, гороскопов и доширака, если их не было в контексте чата!\n"
+            'Верни строго JSON: {"messages": [{"sender": 1, "text": "..."}, {"sender": 2, "text": "..."}]}'
+        )
+        user_prompt = (
+            f"Участник 1 (справа): {name1}\n"
+            f"Участник 2 (слева): {name2}\n\n"
+            f"Контекст общего чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            raw_msgs = data.get("messages") or []
+            parsed: list[tuple[int, str]] = []
+            for item in raw_msgs[:5]:
+                s = 1 if int(item.get("sender", 1)) == 1 else 2
+                t = str(item.get("text") or "").strip()[:100]
+                if t:
+                    parsed.append((s, t))
+            if len(parsed) >= 3:
+                return parsed
+            raise ValueError("Too few fake DM messages")
+        except Exception as exc:
+            logger.warning("Fake DM fallback used: %s", exc)
+            fallbacks = [
+                [
+                    (1, "ты видел что в чате опять началось?"),
+                    (2, "да, сижу молчу, а то щас крайним сделают"),
+                    (1, "если спросят — я вообще спал с десяти"),
+                    (2, "поздно, ты уже кружок в общий скинул ахаха"),
+                    (1, "бля удали пока никто не заскринил"),
+                ],
+                [
+                    (1, "короче никому в чате не говори"),
+                    (2, "что опять натворил?"),
+                    (1, "я случайно лайкнул фотку трёхлетней давности"),
+                    (2, "ну всё, удаляй аккаунт и переезжай"),
+                    (1, "не смешно, придумай отмазку срочно"),
+                ],
+                [
+                    (1, "слушай, выручи до завтра, вообще пусто"),
+                    (2, "опять? ты же вчера говорил что всё под контролем"),
+                    (1, "вчера было вчера, сегодня жизнь внесла правки"),
+                    (2, "ладно, но в чате будешь меня защищать весь месяц"),
+                    (1, "договорились, главное молчи про это"),
+                ],
+            ]
+            return random.choice(fallbacks)
+
+    async def summarize_chat(self, context_messages: list[dict[str, str]]) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages
+        )
+        system_prompt = (
+            "Ты — краткий, но язвительный пересказчик переписки в дружеском чате (TL;DR). "
+            "Прочитай последние сообщения и выдай выжимку, чтобы человек, который всё проспал, "
+            "сразу понял, что тут происходило:\n"
+            "- Главные темы/срачи (3–5 коротких буллетов с именами/@username кто что нёс)\n"
+            "- Главный вывод или мем момента\n"
+            "Пиши живо, по делу и без воды.\n"
+            'Верни строго JSON: {"summary": "..."}'
+        )
+        user_prompt = f"Последние {len(context_messages)} сообщений чата:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            raw_sum = data.get("summary")
+            if isinstance(raw_sum, dict):
+                topics = raw_sum.get("topics") or raw_sum.get("themes") or []
+                concl = raw_sum.get("conclusion") or raw_sum.get("meme") or ""
+                lines = [f"• {_as_text(t)}" for t in topics] if isinstance(topics, list) else [_as_text(topics)]
+                if concl:
+                    lines.append(f"\n📌 Итог: {_as_text(concl)}")
+                summary = "\n".join(lines).strip()
+            else:
+                summary = _as_text(raw_sum)
+            if not summary:
+                raise ValueError("Empty summary")
+            return summary
+        except Exception as exc:
+            logger.warning("Summary fallback used: %s", exc)
+            speakers = list(dict.fromkeys(m["username"] for m in context_messages))
+            return (
+                f"За последние {len(context_messages)} сообщений в чате отметились: "
+                f"{', '.join(speakers[:8])}. "
+                f"Нейронка временно отъехала по лимитам, но судя по всему, как обычно несли дичь."
+            )
+
+    async def generate_doeb(
+        self, author_name: str, text: str, context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — мастер абсурдного доёба с нихуя в дружеском Telegram-чате. "
+            "Тебе дают самое обычное, безобидное сообщение (типа «ок», «доброе утро», «погнали») "
+            "или просто имя участника. Придумай максимально смешной, душный, пассивно-агрессивный "
+            "или шизофренический доёб на пустом месте: придерись к букве, отсутствию точки, энергии сообщения, "
+            "позе, в которой он это писал, или к его карме. 2–3 коротких огненных предложения.\n"
+            'Верни строго JSON: {"doeb": "..."}'
+        )
+        user_prompt = (
+            f"Жертва: {author_name}\n"
+            f"За что цепляемся: \"{text}\"\n\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            doeb = str(data.get("doeb") or "").strip()
+            if not doeb:
+                raise ValueError("Empty doeb")
+            return doeb
+        except Exception as exc:
+            logger.warning("Doeb fallback used: %s", exc)
+            return (
+                f"А вот этот вот тон у {author_name} сейчас вообще к чему был? "
+                f"Написал «{text[:40]}» без души, с какой-то скрытой агрессией — "
+                f"сразу видно, человек сегодня даже не улыбнулся никому."
+            )
+
+    async def generate_duel_story(
+        self, winner_name: str, loser_name: str, context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — комментатор абсурдной дуэли в дружеском чате. "
+            "Тебе уже сказали, кто победил и кто проиграл. Опиши их перестрелку/драку "
+            "в 2–3 коротких, дико смешных предложения с использованием абсурдных предметов (шаурма, клавиатура, тапок, дилдо, факс).\n"
+            'Верни строго JSON: {"story": "..."}'
+        )
+        user_prompt = (
+            f"Победитель: {winner_name}\n"
+            f"Проигравший: {loser_name}\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            story = str(data.get("story") or "").strip()
+            if not story:
+                raise ValueError("Empty duel story")
+            return story
+        except Exception as exc:
+            logger.warning("Duel fallback used: %s", exc)
+            return (
+                f"{winner_name} молниеносно достал вчерашнюю шаурму и прописал {loser_name} "
+                f"критический удар прямо в самомнение. {loser_name} попытался отбиться отмазкой, но ушёл в нокаут!"
+            )
+
+    async def generate_horoscope(
+        self,
+        author_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Пока молчит как партизан."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — поехавший, язвительный астролог дружеского Telegram-чата. "
+            "Составь персональный угарный гороскоп на сегодня для участника на основе его фраз и атмосферы в чате. "
+            "Укажи: 1) что его ждёт сегодня (с юмором и лёгким стёбом), 2) кого или чего избегать, 3) шанс проебаться в процентах. "
+            "Пиши 3–4 коротких предложения.\n"
+            'Верни строго JSON: {"horoscope": "..."}'
+        )
+        user_prompt = (
+            f"Знак зодиака (участник): {author_name}\n"
+            f"Его недавние высеры:\n{quotes_block}\n\n"
+            f"Чё творится в чате:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            h = str(data.get("horoscope") or "").strip()
+            if not h:
+                raise ValueError("Empty horoscope")
+            return h
+        except Exception as exc:
+            logger.warning("Horoscope fallback used: %s", exc)
+            return (
+                f"Марс в ретроградном похуизме намекает: {author_name} сегодня лучше не обещать ничего на завтра. "
+                f"Остерегайся голосовых длиннее 30 секунд и не верь никому, кто пишет «ща буду». "
+                f"Вероятность проебаться сегодня: {random.randint(72, 99)}%."
+            )
+
+    async def generate_parody(
+        self,
+        author_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:25]) or "Обычный чел из чата."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — идеальный пародист. Изучи манеру речи, слова-паразиты, длину фраз, пунктуацию и вайб участника чата по его прошлым сообщениям. "
+            "Напиши ОДНУ короткую реплику (1–2 предложения) в ответ на текущий разговор в чате ТОЧЬ-В-ТОЧЬ так, "
+            "как это написал бы сам этот человек (доведённый до лёгкого абсурда). Не пиши от третьего лица — пиши прямо от его лица.\n"
+            'Верни строго JSON: {"parody": "..."}'
+        )
+        user_prompt = (
+            f"Кого пародируем: {author_name}\n"
+            f"Примеры его реальных сообщений:\n{quotes_block}\n\n"
+            f"О чём сейчас говорят в чате:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            p = str(data.get("parody") or "").strip()
+            if not p:
+                raise ValueError("Empty parody")
+            return p
+        except Exception as exc:
+            logger.warning("Parody fallback used: %s", exc)
+            sample = random.choice(user_quotes) if user_quotes else "хз пацаны я спать"
+            return f"бля ну я хз честно, {sample[:80]}"
+
+    async def generate_excuse(
+        self,
+        author_name: str,
+        situation: str,
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-6:]
+        )
+        system_prompt = (
+            "Ты — элитный, максимально продажный и изворотливый адвокат в дружеском чате. "
+            "Клиент просит придумать ему железобетонную, но дико абсурдную и смешную отмазку для ситуации/сообщения. "
+            "Напиши 2–3 предложения так, чтобы звучало пафосно и солидно, но по сути было полным угаром.\n"
+            'Верни строго JSON: {"excuse": "..."}'
+        )
+        user_prompt = (
+            f"Клиент: {author_name}\n"
+            f"Ситуация / косяк: \"{situation}\"\n\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            exc_text = str(data.get("excuse") or "").strip()
+            if not exc_text:
+                raise ValueError("Empty excuse")
+            return exc_text
+        except Exception as exc:
+            logger.warning("Excuse fallback used: %s", exc)
+            return (
+                f"Официальная позиция защиты: {author_name} не проебался, а выполнял секретное "
+                f"поручение по спасению бездомных котят от ретроградного Меркурия. Пруфы засекречены!"
+            )
+
+    async def analyze_psychotype(
+        self,
+        author_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:30]) or "Молчун-партизан."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — циничный психоаналитик в дружеском Telegram-чате. "
+            "Разбери личность участника по его реальным сообщениям и выдай жёсткий, но дико смешной портрет.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "archetype": архетип личности (2–4 слова)\n'
+            '- "pain": главная боль / травма (1 предложение)\n'
+            '- "triggers": на чём триггерится (1 предложение)\n'
+            '- "forecast": прогноз на жизнь (1 предложение)'
+        )
+        user_prompt = (
+            f"Пациент: {author_name}\n"
+            f"Его сообщения из базы:\n{quotes_block}\n\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            obj = data.get("profile") if isinstance(data.get("profile"), dict) else data
+            if isinstance(obj, dict) and (obj.get("archetype") or obj.get("pain")):
+                return (
+                    f"🎭 Архетип: {_as_text(obj.get('archetype')) or 'Хронический наблюдатель'}\n"
+                    f"💔 Главная боль: {_as_text(obj.get('pain')) or 'Не хватает внимания'}\n"
+                    f"⚡ Триггеры: {_as_text(obj.get('triggers')) or 'Уведомления в 9 утра'}\n"
+                    f"🔮 Прогноз: {_as_text(obj.get('forecast')) or 'Продолжит сидеть в чате до утра'}"
+                )
+            prof = _as_text(data.get("profile"))
+            if not prof:
+                raise ValueError("Empty psychotype")
+            return prof
+        except Exception as exc:
+            logger.warning("Psychotype fallback used: %s", exc)
+            return (
+                f"• Архетип: Хронический наблюдатель\n"
+                f"• Главная боль: Никто не ценит его гениальные мемы\n"
+                f"• Триггер: Уведомления в 9 утра\n"
+                f"• Прогноз: Продолжит пиздеть в чате вместо сна."
+            )
+
+    async def ask_oracle(
+        self,
+        author_name: str,
+        question: str,
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-8:]
+        )
+        system_prompt = (
+            "Ты — упоротый, но мудрый Оракул дружеского чата (магический шар с характером). "
+            "Ответь на вопрос участника в 2–3 коротких предложения: с чёрным юмором, подтянув "
+            "контекст чата если в тему, и в конце дай чёткий вердикт (например «Вердикт: Ебашь» или «Вердикт: Нахуй надо»).\n"
+            'Верни строго JSON: {"answer": "..."}'
+        )
+        user_prompt = (
+            f"Спрашивает: {author_name}\n"
+            f"Вопрос: \"{question}\"\n\n"
+            f"Что творится в чате:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            ans = str(data.get("answer") or "").strip()
+            if not ans:
+                raise ValueError("Empty oracle answer")
+            return ans
+        except Exception as exc:
+            logger.warning("Oracle fallback used: %s", exc)
+            verdict = random.choice(["Ебашь не думая!", "Нахуй надо, сиди дома.", "50 на 50, но ты всё равно проебёшься."])
+            return f"Звёзды чата посмотрели на тебя с сомнением. Вердикт: {verdict}"
+
+    async def generate_epitaph(
+        self,
+        author_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Ушёл молча."
+        system_prompt = (
+            "Ты — чёрный юморист, который пишет смешные эпитафии на надгробия для друзей из чата. "
+            "Придумай короткую (1–2 предложения, до 110 символов) угарную надпись на памятник "
+            "на основе его фраз из чата (например, «Погиб в бою с будильником в 7 утра» или «Умер, так и не скинув сотку»).\n"
+            'Верни строго JSON: {"epitaph": "..."}'
+        )
+        user_prompt = f"Покойник (шуточно): {author_name}\nЕго цитаты:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            ep = str(data.get("epitaph") or "").strip()[:200]
+            if not ep:
+                raise ValueError("Empty epitaph")
+            return ep
+        except Exception as exc:
+            logger.warning("Epitaph fallback used: %s", exc)
+            return random.choice(
+                [
+                    "Погиб в неравном бою с будильником в 7 утра.",
+                    "Ушёл в оффлайн и так и не скинул сотку за шаву.",
+                    "Помер в попытке дочитать одну книгу с 2022 года.",
+                    "Обещал выйти через 5 минут, но время остановилось.",
+                ]
+            )
+
+    async def generate_debate_topic(
+        self,
+        context_messages: Optional[list[dict[str, str]]] = None,
+        custom_topic: str = "",
+    ) -> tuple[str, str, str]:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in (context_messages or [])[-25:]
+        )
+        if custom_topic:
+            system_prompt = (
+                "Пользователь предложил тему для дебатов в чате. Придумай два коротких, ярких названия "
+                "противоположных сторон (до 20 символов каждая).\n"
+                'Верни строго JSON: {"topic": "...", "side_a": "...", "side_b": "..."}'
+            )
+            user_prompt = f"Тема дебатов: {custom_topic}"
+        else:
+            category = random.choice([
+                "деньги, долги и понты",
+                "отношения, свидания и дружба",
+                "работа, дедлайны и лень",
+                "игры, интернет и нейросети",
+                "абсурдные моральные дилеммы",
+                "недавние темы и споры из переписки чата",
+            ])
+            system_prompt = (
+                "Придумай острую, абсурдную и смешную спорную тему для дебатов в дружеском чате "
+                "и два коротких названия сторон (до 20 символов каждая).\n"
+                f"Фокус темы: {category}. Не скатывайся в банальные штампы вроде окрошки или пиццы.\n"
+                'Верни строго JSON: {"topic": "...", "side_a": "...", "side_b": "..."}'
+            )
+            user_prompt = (
+                f"Последние сообщения чата (можешь оттолкнуться от них):\n{chat_block}"
+                if chat_block
+                else f"Дай новую острую тему для дебатов по направлению: {category}."
+            )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            topic = _as_text(data.get("topic"))[:240]
+            a = _as_text(data.get("side_a"))[:28]
+            b = _as_text(data.get("side_b"))[:28]
+            if topic and a and b:
+                return topic, a, b
+        except Exception:
+            pass
+        if custom_topic:
+            return custom_topic[:240], "За", "Против"
+        return random.choice(
+            [
+                ("Удалить историю браузера или потерять телефон на сутки?", "Удалить историю", "Потерять телефон"),
+                ("Что хуже: понедельник утром или севший телефон на 1%?", "Понедельник", "Телефон 1%"),
+                ("Спать до обеда или вставать в 6 утра как дед?", "Спать до обеда", "Вставать в 6"),
+                ("Зайти в долги ради понта или ходить в старом но при бабках?", "Понты", "При бабках"),
+            ]
+        )
+
+    async def judge_debate(
+        self,
+        topic: str,
+        side_a_name: str,
+        side_a_label: str,
+        arg_a: str,
+        side_b_name: str,
+        side_b_label: str,
+        arg_b: str,
+    ) -> tuple[str, str]:
+        system_prompt = (
+            "Ты — судья абсурдных дебатов в дружеском чате. "
+            "Оцени аргументы двух сторон, выбери кто победил ('A' или 'B') и выдай угарный вердикт на 2–3 предложения.\n"
+            'Верни строго JSON: {"winner": "A", "verdict": "..."}'
+        )
+        user_prompt = (
+            f"Тема: {topic}\n"
+            f"Сторона A ({side_a_name}, за '{side_a_label}'): {arg_a}\n"
+            f"Сторона B ({side_b_name}, за '{side_b_label}'): {arg_b}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            w = "A" if str(data.get("winner", "A")).strip().upper() == "A" else "B"
+            v = str(data.get("verdict") or "").strip()
+            if v:
+                return w, v
+        except Exception as exc:
+            logger.warning("Debate judge fallback used: %s", exc)
+        w = random.choice(["A", "B"])
+        win_n = side_a_name if w == "A" else side_b_name
+        return w, f"Оба несли знатную дичь, но {win_n} звучал чуть увереннее, поэтому судья отдаёт победу ему!"
+
+    async def analyze_atmosphere(self, context_messages: list[dict[str, str]]) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-100:]
+        )
+        system_prompt = (
+            "Ты — синоптик эмоциональной погоды в дружеском Telegram-чате. "
+            "Прочитай последние сообщения и выдай смешной «прогноз погоды в чате».\n"
+            "Верни строго JSON с ключами:\n"
+            '- "temp": температура срача (например "+42°C, пахнет жареным")\n'
+            '- "rain": осадки (кринж / нытьё / мемы)\n'
+            '- "wind": ветер переобувания (кто куда дует)\n'
+            '- "warning": предупреждение МЧС на ближайший час'
+        )
+        user_prompt = f"Последние {len(context_messages)} сообщений:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            obj = data.get("forecast") if isinstance(data.get("forecast"), dict) else data
+            if isinstance(obj, dict) and (obj.get("temp") or obj.get("rain")):
+                return (
+                    f"🌡 Температура срача: {_as_text(obj.get('temp'))}\n"
+                    f"🌧 Осадки: {_as_text(obj.get('rain'))}\n"
+                    f"💨 Ветер: {_as_text(obj.get('wind'))}\n"
+                    f"⚠️ МЧС: {_as_text(obj.get('warning'))}"
+                )
+            f = _as_text(data.get("forecast"))
+            if f:
+                return f
+        except Exception as exc:
+            logger.warning("Atmosphere fallback used: %s", exc)
+        return (
+            "🌡 Температура срача: +36.6°C (пока стабильно)\n"
+            "🌧 Осадки: Мелкий кринж с прояснениями\n"
+            "💨 Ветер: Порывистый, в сторону дивана\n"
+            "⚠️ МЧС: Ожидаются внезапные голосовые на 3 минуты."
+        )
+
+    async def generate_anecdote(
+        self, heroes: list[str], context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        )
+        system_prompt = (
+            "Ты — сочинитель жёстких, смешных анекдотов про участников дружеского Telegram-чата. "
+            "Впиши указанных участников в классический абсурдный анекдот (3–5 коротких предложений с панчлайном в конце), "
+            "ОБЯЗАТЕЛЬНО опираясь на темы, слова и события из их недавней переписки.\n"
+            'Верни строго JSON: {"anecdote": "..."}'
+        )
+        user_prompt = (
+            f"Главные герои: {', '.join(heroes)}\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            a = str(data.get("anecdote") or "").strip()
+            if a:
+                return a
+        except Exception as exc:
+            logger.warning("Anecdote fallback used: %s", exc)
+        h1 = heroes[0] if heroes else "@sanya"
+        h2 = heroes[1] if len(heroes) > 1 else "@dima"
+        return (
+            f"Заходят как-то {h1} и {h2} в бар. {h1} говорит: «Ща по одной и домой, завтра дела». "
+            f"На следующее утро оба просыпаются в плацкарте до Воркуты без носков, но с пакетом шаурмы."
+        )
+
+    async def generate_resume(
+        self,
+        author_name: str,
+        user_quotes: list[str],
+        context_messages: Optional[list[dict[str, str]]] = None,
+    ) -> ResumeData:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:15]) or "Опыт засекречен."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in (context_messages or [])[-20:]
+        ) or "Тишина в чате."
+        system_prompt = (
+            f"Ты — саркастичный HR, который составляет мемное резюме на HeadHunter для участника чата {author_name}.\n"
+            f"ВАЖНО: навыки, опыт и причина увольнения должны быть основаны ТОЛЬКО на сообщениях самого {author_name}. "
+            f"Общий контекст чата дан лишь для понимания обстановки — НИКОГДА не приписывай {author_name} слова и действия других участников чата (смотри на имена перед двоеточием!).\n"
+            "Верни строго JSON:\n"
+            '- "salary": смешная желаемая зарплата (до 40 символов, например "2 шаурмы и уважение")\n'
+            '- "experience": смешной стаж (до 50 символов, например "6 лет проёба дедлайнов")\n'
+            '- "skills": 3 смешных навыка через запятую (до 110 символов)\n'
+            '- "fired_reason": смешная причина увольнения с прошлой работы (до 100 символов)'
+        )
+        user_prompt = (
+            f"Кандидат: {author_name}\n"
+            f"Реальные сообщения ИМЕННО {author_name} (основа для резюме):\n{quotes_block}\n\n"
+            f"Общий фон чата (НЕ приписывай {author_name} чужие реплики!):\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            sal = _as_text(data.get("salary"))[:45]
+            exp = _as_text(data.get("experience"))[:55]
+            sk = _as_text(data.get("skills"))[:120]
+            fr = _as_text(data.get("fired_reason"))[:110]
+            if sal and exp and sk and fr:
+                return ResumeData(salary=sal, experience=exp, skills=sk, fired_reason=fr)
+        except Exception as exc:
+            logger.warning("Resume fallback used: %s", exc)
+        return ResumeData(
+            salary="2 шаурмы и сотка на карту",
+            experience="5 лет профессионального игнора чата",
+            skills="Скоростной слив со встреч, генерация отмазок, сон до обеда",
+            fired_reason="Сказал начальнику «ща буду через 5 минут» и пропал на неделю.",
+        )
+
+    async def generate_oscar(self, context_messages: list[dict[str, str]]) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-80:]
+        )
+        system_prompt = (
+            "Ты — ведущий премии «ОСКАР ЧАТА». По последним сообщениям раздай 4 угарные номинации "
+            "конкретным участникам (@username или имя из переписки) с коротким пояснением:\n"
+            "🏆 Золотой пиздабол\n"
+            "🤡 Кринж-момент дня\n"
+            "🤬 Главный токсик\n"
+            "🧠 Самая всратая мысль\n"
+            'Верни строго JSON: {"oscar": "..."}'
+        )
+        user_prompt = f"Переписка:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            o = _as_text(data.get("oscar"))
+            if o:
+                return o
+        except Exception as exc:
+            logger.warning("Oscar fallback used: %s", exc)
+        speakers = list(dict.fromkeys(m["username"] for m in context_messages))
+        s1 = speakers[0] if speakers else "Чат"
+        s2 = speakers[1] if len(speakers) > 1 else s1
+        return (
+            f"🏆 Золотой пиздабол: {s1} — за стабильное сотрясание воздуха\n"
+            f"🤡 Кринж-момент дня: {s2} — сам знает за что\n"
+            f"🤬 Главный токсик: {s1} — не с той ноги встал\n"
+            f"🧠 Самая всратая мысль: коллективное творчество чата"
+        )
+
+    async def generate_nicknames(
+        self, author_name: str, user_quotes: list[str]
+    ) -> list[str]:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:15]) or "Молчун."
+        system_prompt = (
+            "Придумай 3 смешные, едкие, но добрые клички (погоняла) для участника дружеского чата по его сообщениям. "
+            "Каждая кличка — 1–3 слова, до 24 символов.\n"
+            'Верни строго JSON: {"nicks": ["...", "...", "..."]}'
+        )
+        user_prompt = f"Участник: {author_name}\nСообщения:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            nicks = [str(n).strip()[:24] for n in (data.get("nicks") or []) if str(n).strip()]
+            if len(nicks) >= 3:
+                return nicks[:3]
+        except Exception as exc:
+            logger.warning("Nicknames fallback used: %s", exc)
+        return ["Король отмазок", "Диванный снайпер", "Секретный агент"]
+
+    async def generate_pickup(
+        self,
+        author_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Загадочная личность."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-6:]
+        )
+        system_prompt = (
+            "Ты — генератор максимально всратых, нелепых, но дико смешных подкатов в дружеском чате. "
+            "Сочини 1–2 коротких предложения подката к участнику с учётом его сообщений "
+            "(в духе «ты как свежая шаурма в 3 ночи — от тебя невозможно отказаться»).\n"
+            'Верни строго JSON: {"pickup": "..."}'
+        )
+        user_prompt = (
+            f"Цель подката: {author_name}\n"
+            f"Его фразы:\n{quotes_block}\n\n"
+            f"Контекст:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            p = _as_text(data.get("pickup"))
+            if p:
+                return p
+        except Exception as exc:
+            logger.warning("Pickup fallback used: %s", exc)
+        return (
+            f"{author_name}, ты как последняя шаурма у вокзала в 3 часа ночи — "
+            f"риск максимальный, но пройти мимо невозможно."
+        )
+
+    async def generate_breaking_news_text(
+        self, target_name: str, topic: str, context_messages: list[dict[str, str]]
+    ) -> tuple[str, str]:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        ) or "В чате пока тишина."
+        system_prompt = (
+            "Ты — редактор экстренного выпуска новостей «ПЗДЦ TV». "
+            "Сочини максимально абсурдную, смешную срочную новость про участника чата, "
+            "ОБЯЗАТЕЛЬНО опираясь на реальные сообщения, темы, споры и детали из контекста чата "
+            "(и на указанный повод/тему, если они заданы конкретно). "
+            "Не выдумывай левые сюжеты в отрыве от переписки, если в чате есть живой контекст.\n"
+            "Верни строго JSON:\n"
+            '- "headline": громкий короткий заголовок для экрана по мотивам чата (до 70 символов)\n'
+            '- "ticker": бегущая строка с деталями из переписки (до 75 символов)'
+        )
+        user_prompt = (
+            f"Герой новости: {target_name}\n"
+            f"Повод / тема: \"{topic}\"\n\n"
+            f"Последние сообщения чата (главная основа для новости):\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            h = _as_text(data.get("headline"))[:75]
+            t = _as_text(data.get("ticker"))[:80]
+            if h and t:
+                return h, t
+        except Exception as exc:
+            logger.warning("Breaking news fallback used: %s", exc)
+        if context_messages:
+            last_msg = context_messages[-1]["text"].strip().replace("\n", " ")[:45]
+            return (
+                f"{target_name} устроил переполох в чате",
+                f"Очевидцы цитируют: «{last_msg}» — эксперты в шоке",
+            )
+        return (
+            f"{target_name} снова пообещал лечь пораньше",
+            "Эксперты фиксируют критический уровень пиздежа в регионе",
+        )
+
+    async def generate_tarot(
+        self, author_name: str, user_quotes: list[str]
+    ) -> tuple[str, str, bool]:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Загадочный молчун."
+        system_prompt = (
+            "Ты — циничный таролог в дружеском чате. Вытяни для участника абсурдную, мемную карту Таро "
+            "(например, «Перевёрнутый Доширак», «Туз Проёбанных Дедлайнов», «Рыцарь Шаурмы») и дай короткое, "
+            "смешное предсказание на 2 предложения.\n"
+            "Верни строго JSON:\n"
+            '- "card_name": название карты (2–3 слова, до 35 символов)\n'
+            '- "prediction": предсказание (2 коротких предложения)\n'
+            '- "reversed": true или false'
+        )
+        user_prompt = f"Гадаем для: {author_name}\nЕго фразы:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            card = _as_text(data.get("card_name"))[:40]
+            pred = _as_text(data.get("prediction"))
+            rev = bool(data.get("reversed", False))
+            if card and pred:
+                return card, pred, rev
+        except Exception as exc:
+            logger.warning("Tarot fallback used: %s", exc)
+        return (
+            "Перевёрнутый Доширак",
+            "Сегодня звёзды советуют не выходить из дома и никому ничего не обещать — всё равно проебёшься.",
+            True,
+        )
+
+    async def generate_consilium(
+        self, author_name: str, problem: str, context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-6:]
+        )
+        system_prompt = (
+            "Ты разыгрываешь консилиум из 3 упоротых экспертов, которые отвечают на проблему участника чата. "
+            "Каждый даёт 1–2 коротких угарных предложения в своём стиле.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "batya": совет Циничного Бати\n'
+            '- "gypsy": совет Инфоцыгана-миллиардера\n'
+            '- "gopnik": совет Уставшего Гопника'
+        )
+        user_prompt = (
+            f"Пациент: {author_name}\n"
+            f"Проблема: \"{problem}\"\n\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            obj = data.get("advice") if isinstance(data.get("advice"), dict) else data
+            if isinstance(obj, dict) and (obj.get("batya") or obj.get("gypsy") or obj.get("gopnik")):
+                return (
+                    f"🍺 Циничный Батя: {_as_text(obj.get('batya'))}\n\n"
+                    f"🤑 Инфоцыган-миллиардер: {_as_text(obj.get('gypsy'))}\n\n"
+                    f"🚬 Уставший Гопник: {_as_text(obj.get('gopnik'))}"
+                )
+            adv = _as_text(data.get("advice"))
+            if adv:
+                return adv
+        except Exception as exc:
+            logger.warning("Consilium fallback used: %s", exc)
+        return (
+            "🍺 Циничный Батя: Хуйнёй не страдай, иди поешь супа и ложись спать.\n"
+            "🤑 Инфоцыган-миллиардер: Это просто ограничивающее убеждение, брат! Купи мой курс за 99к и выйди из матрицы.\n"
+            "🚬 Уставший Гопник: Короче, не мороси, ща сотку на пиво найдём и само рассосётся."
+        )
+
+    async def generate_startup(
+        self,
+        name1: str,
+        name2: str,
+        quotes1: list[str],
+        quotes2: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        q1 = "\n".join(f'- "{q}"' for q in quotes1[:8]) or "Молчун."
+        q2 = "\n".join(f'- "{q}"' for q in quotes2[:8]) or "Молчун."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-6:]
+        )
+        system_prompt = (
+            "Ты — поехавший венчурный аналитик. Придумай дико смешной совместный стартап для двух участников чата "
+            "на основе их сообщений.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "name": название стартапа\n'
+            '- "idea": суть идеи (1–2 предложения)\n'
+            '- "budget": смешной бюджет\n'
+            '- "fail_reason": почему закроется через 3 дня'
+        )
+        user_prompt = (
+            f"Фаундер 1: {name1}\nЕго цитаты:\n{q1}\n\n"
+            f"Фаундер 2: {name2}\nЕго цитаты:\n{q2}\n\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            obj = data.get("startup") if isinstance(data.get("startup"), dict) else data
+            if isinstance(obj, dict) and (obj.get("name") or obj.get("idea")):
+                return (
+                    f"🚀 Название: {_as_text(obj.get('name'))}\n"
+                    f"💡 Суть: {_as_text(obj.get('idea'))}\n"
+                    f"💰 Бюджет: {_as_text(obj.get('budget'))}\n"
+                    f"💀 Почему сдохнет через 3 дня: {_as_text(obj.get('fail_reason'))}"
+                )
+            s = _as_text(data.get("startup"))
+            if s:
+                return s
+        except Exception as exc:
+            logger.warning("Startup fallback used: %s", exc)
+        return (
+            f"🚀 Название: «Шава-Убер 24/7»\n"
+            f"💡 Суть: {name1} крутит шаурму, а {name2} обещает привезти её «через 5 минут».\n"
+            f"💰 Бюджет: 500 рублей и честное слово.\n"
+            f"💀 Почему закроется: оба проспят открытие и съедят весь уставной капитал."
+        )
+
+    async def to_noble_russian(self, author_name: str, text: str) -> str:
+        system_prompt = (
+            "Ты — русский дворянин XIX века. Перепиши данное сообщение участника чата максимально вычурным, "
+            "пафосным аристократическим слогом XIX века (без мата, но с тонким язвительным высокомерием, "
+            "обращениями вроде «милостивый государь», «извольте-с», «премного обескуражен»).\n"
+            'Верни строго JSON: {"noble": "..."}'
+        )
+        user_prompt = f"Автор: {author_name}\nОригинал: \"{text}\""
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            n = _as_text(data.get("noble"))
+            if n:
+                return n
+        except Exception as exc:
+            logger.warning("Noble fallback used: %s", exc)
+        return (
+            f"Милостивый государь, {author_name} изволил донести до уважаемого собрания мысль: "
+            f"«{text[:90]}», чем привёл публику в крайнее изумление."
+        )
+
+    async def generate_toast(
+        self,
+        target_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:8]) or "Загадочный кент."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-6:]
+        )
+        system_prompt = (
+            "Ты — тамада-философ в дружеском чате. Произнеси пафосный, душевный, но дико смешной и абсурдный "
+            "кавказский/пацанский тост за участника чата, вплетая туда его фразы и косяки. 3 коротких предложения.\n"
+            'Верни строго JSON: {"toast": "..."}'
+        )
+        user_prompt = (
+            f"За кого пьём: {target_name}\nЕго цитаты:\n{quotes_block}\n\nЧат:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            t = _as_text(data.get("toast"))
+            if t:
+                return t
+        except Exception as exc:
+            logger.warning("Toast fallback used: %s", exc)
+        return (
+            f"Так поднимем же бокалы за {target_name}! Чтобы у него телефон никогда не садился на 1%, "
+            f"шаурма всегда была горячей, а отмазки звучали убедительнее, чем у адвоката!"
+        )
+
+    async def generate_price(
+        self, target_name: str, user_quotes: list[str], target_text: str
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:8]) or target_text
+        system_prompt = (
+            "Ты — оценщик на чёрном рынке мемов в чате. Назови абсурдную рыночную цену участника "
+            "(в пачках доширака, шаурмах, старых роутерах и т.д.) и коротко поясни почему. 2–3 коротких предложения.\n"
+            'Верни строго JSON: {"price": "..."}'
+        )
+        user_prompt = f"Лот: {target_name}\nПоследнее сообщение: \"{target_text}\"\nАрхив:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            p = _as_text(data.get("price"))
+            if p:
+                return p
+        except Exception as exc:
+            logger.warning("Price fallback used: %s", exc)
+        return (
+            f"За {target_name} сегодня на рынке дают: 2 пачки доширака, половинку надкусанной шаурмы "
+            f"и нерабочий роутер D-Link. Состояние: требует сна и мотивации."
+        )
+
+    async def generate_scan(
+        self, target_name: str, user_quotes: list[str]
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:15]) or "Данных мало."
+        system_prompt = (
+            "Ты — рентген состояния участника чата. По его сообщениям оцени 4 характеристики в процентах (0-100) "
+            "и короткий смешной диагноз.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "pohuism": число 0..100\n'
+            '- "dukhota": число 0..100\n'
+            '- "brain_battery": число 0..100\n'
+            '- "sleep_dressed": число 0..100\n'
+            '- "note": короткое смешное примечание (1 предложение)'
+        )
+        user_prompt = f"Объект сканирования: {target_name}\nСообщения:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            obj = data.get("scan") if isinstance(data.get("scan"), dict) else data
+            if isinstance(obj, dict) and "pohuism" in obj:
+                return (
+                    f"😎 Уровень похуизма: {obj.get('pohuism')}%\n"
+                    f"🤓 Уровень духоты: {obj.get('dukhota')}%\n"
+                    f"🔋 Заряд батареи мозга: {obj.get('brain_battery')}%\n"
+                    f"🛏 Шанс уснуть в одежде: {obj.get('sleep_dressed')}%\n\n"
+                    f"📌 {_as_text(obj.get('note'))}"
+                )
+            s = _as_text(data.get("scan"))
+            if s:
+                return s
+        except Exception as exc:
+            logger.warning("Scan fallback used: %s", exc)
+        return (
+            f"😎 Уровень похуизма: {random.randint(60, 99)}%\n"
+            f"🤓 Уровень духоты: {random.randint(10, 75)}%\n"
+            f"🔋 Заряд батареи мозга: {random.randint(3, 35)}%\n"
+            f"🛏 Шанс уснуть в одежде: {random.randint(70, 99)}%\n"
+            f"Диагноз: срочно требуется пиво или отпуск."
+        )
+
+    async def generate_movie(
+        self, heroes: list[str], context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        )
+        system_prompt = (
+            "Ты — голливудский продюсер, который снимает треш-блокбастер по переписке в чате. "
+            "Придумай название фильма, жанр, роли для указанных участников, краткий синопсис (2–3 предложения), "
+            "ОБЯЗАТЕЛЬНО основанный на реальных темах и событиях из переписки чата, и оценку критиков.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "title": название фильма\n'
+            '- "genre": жанр\n'
+            '- "roles": объект {"имя": "роль"}\n'
+            '- "synopsis": краткий сюжет (2–3 предложения)\n'
+            '- "critic_score": оценка критиков (например "1.8/10")'
+        )
+        user_prompt = f"В главных ролях: {', '.join(heroes)}\nСобытия чата:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            movie_obj = data.get("movie") if isinstance(data.get("movie"), dict) else data
+            if isinstance(movie_obj, dict) and (movie_obj.get("title") or movie_obj.get("synopsis")):
+                title = _as_text(movie_obj.get("title")) or "Безымянный треш"
+                genre = _as_text(movie_obj.get("genre")) or "Комедия абсурда"
+                roles_raw = movie_obj.get("roles")
+                if isinstance(roles_raw, dict):
+                    roles_txt = "\n".join(f"• {k} — {v}" for k, v in roles_raw.items())
+                elif isinstance(roles_raw, list):
+                    roles_txt = "\n".join(f"• {_as_text(r)}" for r in roles_raw)
+                else:
+                    roles_txt = _as_text(roles_raw)
+                synopsis = _as_text(movie_obj.get("synopsis"))
+                score = _as_text(movie_obj.get("critic_score")) or "2.1/10"
+                parts = [f"🎬 «{title}» ({genre})"]
+                if roles_txt:
+                    parts.append(f"\n🎭 В ролях:\n{roles_txt}")
+                if synopsis:
+                    parts.append(f"\n📖 Сюжет: {synopsis}")
+                parts.append(f"\n⭐ Критики: {score}")
+                return "\n".join(parts)
+            m = _as_text(data.get("movie"))
+            if m:
+                return m
+        except Exception as exc:
+            logger.warning("Movie fallback used: %s", exc)
+        h1 = heroes[0] if heroes else "@sanya"
+        h2 = heroes[1] if len(heroes) > 1 else "@dima"
+        return (
+            f"🎬 «ПЯТЁРОЧКА: СУДНЫЙ ДЕНЬ» (триллер, 18+)\n"
+            f"В ролях: {h1} (человек, который «ща выйдет») и {h2} (хранитель общака).\n"
+            f"Сюжет: весь чат пытается договориться о встрече уже третью неделю, но силы дивана оказываются сильнее. "
+            f"Рейтинг критиков: 1.8/10 (но пацанам зашло)."
+        )
+
+    async def generate_curse_text(self, target_name: str, target_text: str) -> str:
+        system_prompt = (
+            "Ты — древний маг абсурдных бытовых проклятий. Наложи на участника чата максимально смешное, "
+            "беззлобное, но досадное бытовое проклятие (2 коротких предложения, в духе «да намокнут твои носки у порога, "
+            "да остынет твоя шаурма быстрее, чем ты сядешь на диван»).\n"
+            'Верни строго JSON: {"curse": "..."}'
+        )
+        user_prompt = f"Жертва: {target_name}\nЗа что проклинаем: \"{target_text}\""
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            c = _as_text(data.get("curse"))
+            if c:
+                return c
+        except Exception as exc:
+            logger.warning("Curse fallback used: %s", exc)
+        return (
+            f"Да намокнут носки {target_name} в первой же луже в коридоре, и да разрядится его телефон "
+            f"ровно на 1% за секунду до отправки самого важного мема!"
+        )
+
+    async def generate_book(
+        self, author_name: str, user_quotes: list[str]
+    ) -> tuple[str, str, str]:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:12]) or "Молчун."
+        system_prompt = (
+            "Ты — редактор издательства «Балабол-Пресс». Придумай смешную обложку и аннотацию автобиографии участника чата.\n"
+            "Верни строго JSON:\n"
+            '- "title": громкое название книги (2–5 слов, до 45 символов)\n'
+            '- "subtitle": короткий подзаголовок на обложку (до 60 символов)\n'
+            '- "blurb": смешная аннотация (2 коротких предложения)'
+        )
+        user_prompt = f"Автор: {author_name}\nЕго цитаты:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            t = _as_text(data.get("title"))[:50]
+            s = _as_text(data.get("subtitle"))[:70]
+            b = _as_text(data.get("blurb"))
+            if t and s and b:
+                return t, s, b
+        except Exception as exc:
+            logger.warning("Book fallback used: %s", exc)
+        return (
+            "1001 способ выйти через 5 минут",
+            "Бестселлер среди тех, кто всё ещё в трусах дома",
+            f"Откровенная история о том, как {author_name} годами обещал пацанам прийти вовремя и ни разу не пришёл.",
+        )
+
+    async def generate_sendoff(self, target_name: str, target_text: str) -> str:
+        style = random.choice(
+            ["душный корпоративный HR", "морской пират XVIII века", "советский диктор новостей", "уставшая тёща"]
+        )
+        system_prompt = (
+            f"Ты — {style}. Изощрённо, креативно и максимально смешно пошли участника чата нахуй "
+            "(или далеко и надолго) в заданном стиле, привязавшись к его сообщению. 1–2 коротких предложения.\n"
+            'Верни строго JSON: {"sendoff": "..."}'
+        )
+        user_prompt = f"Кого посылаем: {target_name}\nСообщение: \"{target_text}\""
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            s = _as_text(data.get("sendoff"))
+            if s:
+                return s
+        except Exception as exc:
+            logger.warning("Sendoff fallback used: %s", exc)
+        return (
+            f"Коллега {target_name}, вынуждены релоцировать вас в направлении детородного органа "
+            f"в связи с несоответствием нашему вайбу."
+        )
+
+    async def generate_would_you_rather(self) -> tuple[str, str]:
+        system_prompt = (
+            "Придумай максимально абсурдную, смешную дилемму «Что бы ты выбрал?» для дружеского чата: "
+            "два коротких, но равноценно угарных/нелепых варианта (до 45 символов каждый).\n"
+            'Верни строго JSON: {"option_a": "...", "option_b": "..."}'
+        )
+        try:
+            data = await self._ask_json(system_prompt, "Дай дилемму")
+            a = _as_text(data.get("option_a"))[:55]
+            b = _as_text(data.get("option_b"))[:55]
+            if a and b:
+                return a, b
+        except Exception as exc:
+            logger.warning("WYR fallback used: %s", exc)
+        return random.choice(
+            [
+                ("Всю жизнь есть только холодную шаурму", "В каждой маршрутке громко желать всем приятного"),
+                ("Чтобы телефон всегда держал 3% заряда", "Чтобы каждый твой войс был ровно 4 минуты"),
+                ("Просыпаться в 5 утра без будильника", "Забывать имя каждого нового знакомого через 2 сек."),
+            ]
+        )
+
+    async def generate_recipe(self, target_name: str, user_quotes: list[str]) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Загадочный вкус."
+        system_prompt = (
+            "Ты — шеф-повар абсурдной кухни. Придумай фирменный коктейль или блюдо в честь участника чата "
+            "по его сообщениям.\n"
+            "Верни строго JSON с ключами:\n"
+            '- "dish_name": смешное название блюда/коктейля\n'
+            '- "ingredients": список из 3–4 смешных ингредиентов\n'
+            '- "serving": как подавать (1–2 предложения)'
+        )
+        user_prompt = f"В честь кого: {target_name}\nЕго фразы:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            obj = data.get("recipe") if isinstance(data.get("recipe"), dict) else data
+            if isinstance(obj, dict) and (obj.get("dish_name") or obj.get("ingredients")):
+                dish = _as_text(obj.get("dish_name")) or f"Коктейль от {target_name}"
+                ing_raw = obj.get("ingredients")
+                if isinstance(ing_raw, list):
+                    ing_txt = "\n".join(f"• {_as_text(i)}" for i in ing_raw if _as_text(i))
+                else:
+                    ing_txt = _as_text(ing_raw)
+                serving = _as_text(obj.get("serving") or obj.get("serving_instruction"))
+                parts = [f"🍽 «{dish}»"]
+                if ing_txt:
+                    parts.append(f"\n🧂 Ингредиенты:\n{ing_txt}")
+                if serving:
+                    parts.append(f"\n🥣 Подача: {serving}")
+                return "\n".join(parts)
+            r = _as_text(data.get("recipe"))
+            if r:
+                return r
+        except Exception as exc:
+            logger.warning("Recipe fallback used: %s", exc)
+        return (
+            f"🍹 Коктейль «Обещание {target_name}»:\n"
+            f"• 100 мл «ща буду»\n• Щепотка игнора\n• 2 кубика проёбанного дедлайна\n"
+            f"Подавать холодным в 4 часа утра."
+        )
+
+    async def generate_fine(
+        self,
+        target_name: str,
+        target_text: str,
+        context_messages: Optional[list[dict[str, str]]] = None,
+    ) -> tuple[str, int]:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in (context_messages or [])[-20:]
+        ) or "Тишина в эфире."
+        system_prompt = (
+            "Ты — инспектор ГИБДД чата. Выпиши смешной штраф за нарушение правил переписки, "
+            "ОБЯЗАТЕЛЬНО привязанный к сообщению нарушителя и реальному контексту чата.\n"
+            "Верни строго JSON:\n"
+            '- "violation": короткая смешная формулировка нарушения по мотивам чата (до 90 символов)\n'
+            '- "amount": число от 10 до 40'
+        )
+        user_prompt = (
+            f"Нарушитель: {target_name}\n"
+            f"Повод / сообщение: \"{target_text}\"\n\n"
+            f"Контекст чата:\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            v = _as_text(data.get("violation"))[:100]
+            amt = max(10, min(40, int(data.get("amount", 20))))
+            if v:
+                return v, amt
+        except Exception as exc:
+            logger.warning("Fine fallback used: %s", exc)
+        return "Превышение допустимой скорости пиздежа в жилой зоне чата", random.randint(10, 35)
+
+    async def generate_passport_traits(
+        self, author_name: str, user_quotes: list[str]
+    ) -> str:
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Молчит как партизан."
+        system_prompt = (
+            "Ты — паспортист-циник в дружеском чате. Напиши графу «Особые приметы» для мем-паспорта участника "
+            "на основе его сообщений (1–2 короткие ёмкие фразы, до 110 символов).\n"
+            'Верни строго JSON: {"traits": "..."}'
+        )
+        user_prompt = f"Гражданин: {author_name}\nЕго цитаты:\n{quotes_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            t = _as_text(data.get("traits"))[:120]
+            if t:
+                return t
+        except Exception as exc:
+            logger.warning("Passport traits fallback used: %s", exc)
+        return "Обещает лечь пораньше, пропадает на 3 часа, появляется с мемом."
+
+    async def generate_fanfic(
+        self, context_messages: list[dict[str, str]]
+    ) -> str:
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-30:]
+        )
+        system_prompt = (
+            "Ты — сценарист абсурдного ситкома/фанфика по переписке в дружеском чате "
+            "(в духе «Офиса», «Бригады» или «Криминального чтива»). "
+            "Напиши короткую смешную сценку (4–6 коротких реплик/абзацев, до 900 символов) "
+            "с реальными участниками, их шутками и темами из контекста чата.\n"
+            "Верни строго JSON:\n"
+            '- "title": название серии/главы\n'
+            '- "scene": текст сценки'
+        )
+        user_prompt = f"Последние сообщения чата:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            title = _as_text(data.get("title"))
+            scene = _as_text(data.get("scene"))
+            if scene:
+                return f"«{title}»\n\n{scene}" if title else scene
+        except Exception as exc:
+            logger.warning("Fanfic fallback used: %s", exc)
+        return (
+            "«Серия 404: Сервер упал, а пиво тёплое»\n\n"
+            "Все участники чата собрались на экстренное совещание, но в итоге 2 часа спорили, "
+            "кто именно должен был заказать пиццу. Победила лень."
+        )
+
+    async def reply_in_chat(
+        self,
+        author_name: str,
+        user_text: str,
+        context_messages: list[dict[str, str]],
+        author_quotes: list[str],
+        replied_bot_text: str = "",
+    ) -> str:
+        """Reply naturally when mentioned or replied to in chat."""
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        ) or "В чате пока тишина."
+        quotes_block = "\n".join(f'- "{q}"' for q in author_quotes[:6]) or "Нет архивных цитат."
+        reply_ctx = (
+            f"Предыдущее сообщение бота (на которое ответили): \"{replied_bot_text[:300]}\"\n"
+            if replied_bot_text
+            else ""
+        )
+        system_prompt = (
+            f"Ты — свой человек в дружеском Telegram-чате (бот-судья Трибунала с характером: "
+            f"остроумный, дерзкий, циничный, но по-дружески, иногда с лёгким матом).\n"
+            f"ВАЖНО: сейчас ты отвечаешь КОНКРЕТНО участнику {author_name}. "
+            f"Внимательно смотри на имена авторов перед двоеточием в общем контексте чата! "
+            f"НИКОГДА не путай участников и не приписывай {author_name} слова, поступки или сообщения, которые писали другие люди в чате. "
+            f"Если используешь прошлые факты про {author_name}, бери только то, что реально относится к {author_name}.\n"
+            f"Ответь коротко и живо (1–3 предложения) по сути вопроса или подъёба. "
+            f"Не будь душным ИИ-ассистентом и не пиши шаблонные дисклеймеры.\n"
+            'Верни строго JSON: {"reply": "..."}'
+        )
+        user_prompt = (
+            f"Собеседник (кому ты отвечаешь): {author_name}\n"
+            f"{reply_ctx}"
+            f"Его сообщение тебе: \"{user_text}\"\n\n"
+            f"Реальные сообщения/цитаты ИМЕННО {author_name} (принадлежат только ему):\n{quotes_block}\n\n"
+            f"Общий контекст чата (смотри на авторов перед двоеточием!):\n{chat_block}"
+        )
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            r = _as_text(data.get("reply"))
+            if r:
+                return r
+        except Exception as exc:
+            logger.warning("Chat reply fallback used: %s", exc)
+        return f"{author_name}, ты щас сам понял чё высрал, или пояснительную бригаду вызывать?"
+
+    async def fact_check(
+        self,
+        claim: str,
+        author_name: str,
+        context_messages: list[dict[str, str]],
+    ) -> tuple[str, str]:
+        """Verify a factual claim using Gemini with Google Search grounding."""
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-10:]
+        )
+        prompt = (
+            f"Ты — жёсткий, но объективный фактчекер в Telegram-чате. Участник {author_name} утверждает:\n"
+            f"«{claim}»\n\n"
+            f"Недавний контекст чата (чтобы понять о чём спор):\n{chat_block}\n\n"
+            "Проверь это утверждение с помощью поиска в интернете и ответь СТРОГО в 2 строках:\n"
+            "ВЕРДИКТ: <одно слово из списка: ПРАВДА | ПИЗДЁЖ | ЧАСТИЧНО | СПОРНО>\n"
+            "РАЗБОР: <2-3 коротких, чётких предложения с реальными фактами, датами/цифрами и лёгкой иронией>"
+        )
+
+        if self.api_key:
+            timeout = aiohttp.ClientTimeout(total=30)
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+                for model_name in [m for m in self._model_chain() if m.startswith("gemini-")]:
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{model_name}:generateContent?key={self.api_key}"
+                    )
+                    gen_cfg: dict[str, Any] = {
+                        "temperature": 0.4,
+                        "maxOutputTokens": 1000,
+                    }
+                    if "3" in model_name or "2.5" in model_name:
+                        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                    payload = {
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "tools": [{"google_search": {}}],
+                        "generationConfig": gen_cfg,
+                        "safetySettings": [
+                            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                        ],
+                    }
+                    try:
+                        async with session.post(url, json=payload, proxy=self.proxy) as resp:
+                            if resp.status >= 400:
+                                err_body = (await resp.text())[:160]
+                                logger.warning("FactCheck HTTP %s on %s: %s", resp.status, model_name, err_body)
+                                continue
+                            data = await resp.json()
+                        parts = (
+                            data.get("candidates", [{}])[0]
+                            .get("content", {})
+                            .get("parts", [])
+                        )
+                        raw = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+                        if raw:
+                            verdict = "СПОРНО"
+                            explanation = raw
+                            for line in raw.splitlines():
+                                upper = line.strip().upper()
+                                if upper.startswith("ВЕРДИКТ:"):
+                                    v_raw = line.split(":", 1)[1].strip().upper()
+                                    for cand in ("ПРАВДА", "ПИЗДЁЖ", "ЧАСТИЧНО", "СПОРНО"):
+                                        if cand in v_raw:
+                                            verdict = cand
+                                            break
+                                elif upper.startswith("РАЗБОР:"):
+                                    explanation = line.split(":", 1)[1].strip()
+                            if explanation:
+                                return verdict, explanation
+                    except Exception as exc:
+                        logger.warning("FactCheck search failed on %s: %s", model_name, exc)
+
+        # Fallback to standard model chain (Gemma/Groq) if Google Search grounding quota is exhausted.
+        if self.api_key or self.groq_api_key:
+            try:
+                data = await self._ask_json(
+                    "Ты — фактчекер. Верни строго JSON: "
+                    '{"verdict": "ПРАВДА|ПИЗДЁЖ|ЧАСТИЧНО|СПОРНО", "explanation": "2-3 коротких предложения с фактами"}',
+                    f"Утверждение {author_name}: «{claim}»\nКонтекст:\n{chat_block}",
+                )
+                v = _as_text(data.get("verdict")).upper()
+                expl = _as_text(data.get("explanation"))
+                verdict = next((c for c in ("ПРАВДА", "ПИЗДЁЖ", "ЧАСТИЧНО", "СПОРНО") if c in v), "СПОРНО")
+                if expl:
+                    return verdict, expl
+            except Exception as exc:
+                logger.warning("FactCheck JSON fallback failed: %s", exc)
+
+        return (
+            "СПОРНО",
+            f"Поиск сейчас недоступен, но заявление {author_name} выглядит подозрительно. Требуются пруфы!",
+        )
+
+    async def generate_provocation(
+        self, context_messages: list[dict[str, str]]
+    ) -> str:
+        """Generate a provocative topic/question based on chat context to spark debate."""
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+        ) or "Тишина в чате."
+        system_prompt = (
+            "Ты — главный провокатор и поджигатель срачей в дружеском Telegram-чате. "
+            "Прочитай переписку и вбрось 1 максимально провокационный, острый вопрос или спорный тезис (2–3 коротких предложения), "
+            "опираясь на недавние темы или участников чата (можешь поддеть кого-то по нику из контекста), "
+            "чтобы все моментально начали спорить.\n"
+            'Верни строго JSON: {"bait": "..."}'
+        )
+        user_prompt = f"Последние сообщения чата:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            b = _as_text(data.get("bait"))
+            if b:
+                return b
+        except Exception as exc:
+            logger.warning("Provocation fallback used: %s", exc)
+        return (
+            "Давайте честно: кто в этом чате чаще всех обещает «завтра точно сделаю», "
+            "а потом сливается в последний момент? Отмечайте главного пиздабола."
+        )
+
+    async def generate_interrogation_questions(
+        self,
+        target_name: str,
+        user_quotes: list[str],
+        context_messages: list[dict[str, str]],
+    ) -> list[str]:
+        """Generate 3 awkward, funny interrogation questions tailored to a user."""
+        quotes_block = "\n".join(f'- "{q}"' for q in user_quotes[:10]) or "Почти не светился."
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-15:]
+        ) or "Тишина в чате."
+        system_prompt = (
+            "Ты — жёсткий, но смешной следователь и интервьюер в дружеском чате. "
+            "Придумай ровно 3 коротких каверзных, неудобных вопроса для участника чата, "
+            "опираясь ТОЛЬКО на его собственные прошлые фразы и сообщения (без притягивания чужих тем и левых клише).\n"
+            'Верни строго JSON: {"questions": ["вопрос 1", "вопрос 2", "вопрос 3"]}'
+        )
+        user_prompt = (
+            f"Допрашиваемый: {target_name}\n"
+            f"Фразы из архива:\n{quotes_block}\n\n"
+            f"Недавние сообщения ТОЛЬКО допрашиваемого:\n{chat_block}"
+        )
+        fallback = [
+            f"{target_name}, сколько раз за эту неделю ты обещал лечь пораньше и проебал?",
+            "Какой самый тупой поступок ты совершил(а) в этом месяце, о котором стыдно рассказать в чате?",
+            "Какое своё сообщение в этом чате ты бы хотел(а) удалить навсегда и почему?",
+        ]
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            qs = data.get("questions")
+            if isinstance(qs, list):
+                cleaned = [_as_text(q) for q in qs if _as_text(q)]
+                if len(cleaned) >= 3:
+                    return cleaned[:3]
+        except Exception as exc:
+            logger.warning("Interrogation questions fallback used: %s", exc)
+        return fallback
+
+    async def generate_interrogation_verdict(
+        self, target_name: str, qa_pairs: list[tuple[str, str]]
+    ) -> str:
+        """Summarize a 3-question interrogation into a funny Dud/protocol verdict."""
+        qa_block = "\n\n".join(
+            f"Вопрос {i + 1}: {q}\nОтвет: {a}" for i, (q, a) in enumerate(qa_pairs)
+        )
+        system_prompt = (
+            "Ты — ведущий дерзкого шоу-допроса в Telegram-чате. "
+            "Прочитай 3 вопроса и ответы участника и выдай краткий, угарный вердикт (3–4 предложения): "
+            "где он спалился, где нагло напиздел и какой итоговый диагноз по итогам допроса.\n"
+            'Верни строго JSON: {"verdict": "..."}'
+        )
+        user_prompt = f"Допрашиваемый: {target_name}\n\n{qa_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            v = _as_text(data.get("verdict"))
+            if v:
+                return v
+        except Exception as exc:
+            logger.warning("Interrogation verdict fallback used: %s", exc)
+        return (
+            f"Протокол допроса {target_name} закрыт: показания путаные, глаза бегают, "
+            f"веры ноль, но за смелость выйти на ковёр засчитывается."
+        )
+
+    async def generate_intel_report(
+        self, chat_title: str, context_messages: list[dict[str, str]]
+    ) -> str:
+        """Generate a private admin intelligence report from recent chat messages."""
+        chat_block = "\n".join(
+            f"{m['username']}: {m['text']}" for m in context_messages[-150:]
+        ) or "В чате пусто."
+        system_prompt = (
+            "Ты — начальник разведки и аналитик чата. Подготовь закрытый, чёткий и чуть ироничный отчёт "
+            "для админа по последним сообщениям (до 1100 символов):\n"
+            "1) Главные темы и повестка дня\n"
+            "2) Кто с кем спорит/конфликтует или кого стебут\n"
+            "3) Самые активные участники и общее настроение чата\n"
+            'Верни строго JSON: {"report": "..."}'
+        )
+        user_prompt = f"Чат: {chat_title}\n\nПоследние сообщения:\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt)
+            r = _as_text(data.get("report"))
+            if r:
+                return r
+        except Exception as exc:
+            logger.warning("Intel report fallback used: %s", exc)
+        return (
+            f"По чату «{chat_title}» проанализировано {len(context_messages)} сообщ.: "
+            f"обстановка штатная, нейронка временно на техперерыве."
+        )
