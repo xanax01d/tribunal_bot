@@ -1,0 +1,1 @@
+"""Tribunal Telegram bot package."""
