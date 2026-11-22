@@ -1,0 +1,2933 @@
+"""BS-translator, polygraph, criminal dossier, and active curse interceptor."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import io
+import random
+import re
+import time
+from typing import Optional
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    InputSticker,
+    Message,
+    User,
+)
+
+from bot.config import is_ignored_chat, is_root_user
+from bot.db import Database
+from bot.handlers.chaos import capture_interrogation_answer
+from bot.handlers.court import (
+    _apply_chat_title,
+    _fetch_avatar_bytes,
+    capture_defense,
+    restore_chat_tag,
+)
+from bot.handlers.games import capture_debate_arg
+from bot.images import (
+    generate_fake_dm_screenshot,
+    generate_marriage_cert,
+    generate_newspaper,
+    generate_polygraph,
+    generate_psych_note,
+    generate_quote_card,
+    generate_shame_poster,
+    quote_image_to_sticker_png,
+)
+from bot.llm import FALLBACK_TITLES, TribunalBrain, mock_parrot_text
+
+router = Router(name="roast")
+_POINTS_LAST_EARNED: dict[tuple[int, int], float] = {}
+_MENTION_REPLY_LAST: dict[int, float] = {}
+MENTION_COOLDOWN_SEC = 8.0
+
+
+def _display_name(username: Optional[str], full_name: Optional[str]) -> str:
+    if username:
+        return f"@{username}"
+    return full_name or "Безымянный"
+
+
+def _extract_mentions(text: str) -> list[str]:
+    return re.findall(r"@([A-Za-z0-9_]{3,})", text or "")
+
+
+async def _require_admin(message: Message, bot: Bot) -> bool:
+    if not message.from_user:
+        return False
+    if is_root_user(message.from_user):
+        return True
+    if message.chat.type in ("group", "supergroup"):
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+        if member.status not in ("administrator", "creator"):
+            await message.reply("⚖️ Эта команда доступна только админам чата!")
+            return False
+    return True
+
+
+@router.message(Command("start", "help"))
+async def cmd_help(message: Message) -> None:
+    text = (
+        "⚖️ <b>ТРИБУНАЛ ЧАТА</b> — все команды:\n\n"
+        "<b>🔨 Суд и наказания:</b>\n"
+        "• <code>/суд</code> — завести дело с магшотом, 25с оправдания и судом присяжных\n"
+        "• <code>/пиздеж</code> — переводчик с пиздабольского (реплаем)\n"
+        "• <code>/фактчек</code> — проверка фактов через поиск (реплаем или текстом)\n"
+        "• <code>/полиграф</code> — детектор лжи с графиком (реплаем)\n"
+        "• <code>/помиловать</code> — снять прослушку/клоуна/тег (админам)\n"
+        "• <code>/дело</code> — личное дело, ходки и баллы\n\n"
+        "<b>🤡 Прожарка и мемы:</b>\n"
+        "• <code>/справка</code> — выписка из ПНД №69 (реплаем)\n"
+        "• <code>/рожа</code> — прожарка аватарки по Vision\n"
+        "• <code>/разбор</code> — разбор любой фотки или скрина (реплаем)\n"
+        "• <code>/цитата</code> / <code>/рандом</code> — карточка «Цитаты великих людей»\n"
+        "• <code>/цитаты</code> — сохранённый цитатник чата и профиль цитат\n"
+        "• <code>/переобулся</code> — поймать на противоречии по архиву\n"
+        "• <code>/хуйня</code> — доёб с нихуя\n"
+        "• <code>/послать</code> — изощрённый посыл в случайном образе\n"
+        "• <code>/проклятие</code> — бытовое проклятие реплаем\n"
+        "• <code>/штраф</code> — квитанция ГИБДД чата\n"
+        "• <code>/эпитафия</code> — надгробная плита кента\n"
+        "• <code>/резюме</code> — карточка hh.chat | <code>/книга</code> — обложка книги\n"
+        "• <code>/паспорт</code> — PNG-паспорт гражданина чата\n"
+        "• <code>/срочно</code> — экстренный выпуск «ПЗДЦ TV»\n"
+        "• <code>/подстава</code> — скрин фейковой ночной лички\n\n"
+        "<b>🧠 Чат и нейронка:</b>\n"
+        "• <code>/summary [часы/м]</code> — пересказ чата по времени (по умолч. 1 час)\n"
+        "• <code>/атмосфера</code> — метеосводка за 100 сообщ.\n"
+        "• <code>/газета</code> — «Вечерний пиздёж» | <code>/оскар</code> — премия чата\n"
+        "• <code>/кино</code> — треш-блокбастер | <code>/анекдот</code> — анекдот про кентов\n"
+        "• <code>/срач</code> — разбор перепалки UFC | <code>/пародия</code> — клон стиля\n"
+        "• <code>/фанфик</code> — мини-ситком по последним сообщениям\n"
+        "• <code>/вброс</code> — провокация для разжигания срача в тихом чате\n"
+        "• <code>/допрос</code> — блиц-допрос из 3 каверзных вопросов (+15 б.)\n"
+        "• <code>/психотип</code> / <code>/скан</code> / <code>/таро</code> / <code>/гороскоп</code>\n"
+        "• <code>/оракул</code> / <code>/консилиум</code> / <code>/отмазка</code> / <code>/дворянин</code>\n"
+        "• <code>/стартап</code> / <code>/рецепт</code> / <code>/тост</code> / <code>/подкат</code>\n\n"
+        "<b>🎮 Игры и баллы:</b>\n"
+        "• <code>/дуэль</code> (20 б.) | <code>/дебаты</code> (+30 б., адм.) | <code>/выбор</code>\n"
+        "• <code>/барабан</code> (+10 б./клик) | <code>/дилемма</code> (адм.) | <code>/лутбокс</code> (адм.)\n"
+        "• <code>/рулетка [ставка]</code> | <code>/ограбить</code> | <code>/взлом</code> (25 б.)\n"
+        "• <code>/лотерея</code> (адм.) | <code>/налог</code> (адм.) | <code>/передать</code> | <code>/магазин</code>\n"
+        "• <code>/ставка [тема]</code> — тотализатор | <code>/бонус</code> — ежедневные баллы | <code>/баланс</code>\n"
+        "• <code>/общак</code> / <code>/рейд</code> — казна чата | <code>/ачивки</code> — достижения\n"
+        "• <code>/болталка</code> — вкл/выкл ответы бота на реплаи и теги (адм.)\n"
+        "• <code>/статус</code> — статус бота и лимиты нейронок (адм./рут)\n"
+        "• <code>/игнорировать</code> — тотальный игнор юзера, кроме /суд (адм.)\n"
+        "• <code>/выдать</code> / <code>/списать</code> — начислить/списать баллы (рут)\n"
+        "• <code>/амнистия</code> / <code>/наказанные</code> — снять все кары в чате (адм.)\n"
+        "• <code>/заказ</code> — награда из общака за голову кента (адм.)\n"
+        "• <code>/казнь</code> — колесо случайных кар для юзера (адм.)\n"
+        "• <code>/облава</code> — проверка молчунов за 25с со штрафом в общак (адм.)\n"
+        "• <code>/админка</code> — панель управления чатом и пульт по реплаю (адм.)\n"
+        "• <code>/разведка</code> — закрытый отчёт по чату в ЛС (адм.)\n"
+        "• <code>/логи</code> — последние строки лога сервера (рут)\n"
+        "• <code>/топ</code> | <code>/шип</code> | <code>/погоняло</code> | <code>/обещание</code> | <code>/исповедь</code> (в ЛС)"
+    )
+    await message.reply(text, parse_mode="HTML")
+
+
+@router.message(Command("помиловать", "pardon"))
+async def cmd_pardon(message: Message, bot: Bot, db: Database) -> None:
+    if not message.from_user:
+        return
+    if message.chat.type in ("group", "supergroup") and not is_root_user(message.from_user):
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+        if member.status not in ("administrator", "creator"):
+            await message.reply("⚖️ Помиловать может только админ чата, не выёбывайся.")
+            return
+
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply(
+            "🕊 Реплайни <code>/помиловать</code> на сообщение того, с кого снять прослушку/клоуна.",
+            parse_mode="HTML",
+        )
+        return
+
+    target = message.reply_to_message.from_user
+    if target.id == message.from_user.id:
+        await message.reply("🤡 Самого себя миловать нельзя! Проси другого админа или откупайся в /магазин.")
+        return
+
+    await db.upsert_user(
+        message.chat.id, target.id, target.username or "", target.full_name
+    )
+    curse = await db.get_active_curse(message.chat.id, target.id)
+    await db.clear_curse(message.chat.id, target.id)
+    has_title, prev_tag = await db.clear_title_and_get_prev(message.chat.id, target.id)
+
+    tag_restored = False
+    if message.chat.type in ("group", "supergroup") and (has_title or prev_tag is not None):
+        tag_restored = await restore_chat_tag(bot, message.chat.id, target.id, prev_tag)
+
+    if not curse and not has_title and not tag_restored:
+        await message.reply("🤷‍♂️ На этом персонаже и так нет ни прослушки, ни позорного тега.")
+        return
+
+    name = _display_name(target.username, target.full_name)
+    extra = (
+        f" (вернул старый тег «{html.escape(prev_tag)}»)"
+        if tag_restored and prev_tag
+        else (" (тег очищен)" if tag_restored else "")
+    )
+    await message.reply(
+        f"🕊 <b>Помилован!</b> По указу админа с {html.escape(name)} сняты прослушка, клоун и позорный тег{extra}.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("хуйня", "доеб", "доёб", "doeb"))
+async def cmd_doeb(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    me = await bot.get_me()
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target = message.reply_to_message.from_user
+        target_uid = target.id
+        author_name = _display_name(target.username, target.full_name)
+        target_text = (
+            message.reply_to_message.text or message.reply_to_message.caption or ""
+        ).strip() or "[просто существует в чате]"
+        reply_to_id = message.reply_to_message.message_id
+    else:
+        args = (message.text or "").split()[1:]
+        mentions = [a for a in args if a.startswith("@")]
+        picked = (
+            await db.get_user_by_username(chat_id, mentions[0])
+            if mentions
+            else None
+        )
+        if not picked:
+            pair = await db.get_two_random_users(chat_id, exclude_ids=(me.id,))
+            picked = pair[0] if pair else None
+        if not picked:
+            await message.reply("🤷‍♂️ Не до кого доебаться — в базе пока никого нет!")
+            return
+        target_uid = picked[0]
+        author_name = picked[1]
+        quotes = await db.get_user_old_quotes(chat_id, picked[0], limit=1)
+        target_text = quotes[0] if quotes else "просто сидит молчит в чате"
+        reply_to_id = message.message_id
+
+    context = await db.get_user_context(chat_id, target_uid, limit=12)
+    doeb = await brain.generate_doeb(author_name, target_text, context)
+    await message.reply(
+        f"🤨 <b>ДОЁБ С НИХУЯ // {html.escape(author_name)}</b>\n\n{html.escape(doeb)}",
+        parse_mode="HTML",
+        reply_to_message_id=reply_to_id,
+    )
+
+
+@router.message(Command("summary", "саммари", "итоги", "tldr"))
+async def cmd_summary(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    parts = (message.text or "").split()
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if arg.endswith(("м", "m")) and arg[:-1].isdigit():
+        mins = max(5, min(180, int(arg[:-1])))
+        seconds_ago = mins * 60
+        period_label = f"за последние {mins} мин."
+    else:
+        raw_h = arg[:-1] if arg.endswith(("ч", "h")) else arg
+        hours = max(1, min(24, int(raw_h))) if raw_h.isdigit() else 1
+        seconds_ago = hours * 3600
+        if hours == 1:
+            period_label = "за последний 1 час"
+        elif 2 <= hours <= 4:
+            period_label = f"за последние {hours} часа"
+        else:
+            period_label = f"за последние {hours} часов"
+
+    context = await db.get_context_since(message.chat.id, seconds_ago=seconds_ago, limit=250)
+    if len(context) < 3:
+        await message.reply(f"📝 {period_label.capitalize()} в чате почти никто не писал!")
+        return
+
+    wait_msg = await message.reply(f"📝 Читаю сообщения {period_label}...")
+    summary = await brain.summarize_chat(context)
+
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+    await message.reply(
+        f"📝 <b>ЧЁ ПРОИСХОДИЛО В ЧАТЕ ({period_label})</b>\n\n"
+        f"{html.escape(summary)}",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("подстава", "fake", "фейк"))
+async def cmd_fake_dm(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    me = await bot.get_me()
+    args = (message.text or "").split()[1:]
+    mentions = [a for a in args if a.startswith("@")]
+
+    id1: Optional[int] = None
+    name1 = ""
+    id2: Optional[int] = None
+    name2 = ""
+
+    if len(mentions) >= 2:
+        u1 = await db.get_user_by_username(chat_id, mentions[0])
+        u2 = await db.get_user_by_username(chat_id, mentions[1])
+        if u1 and u2 and u1[0] != u2[0]:
+            (id1, name1), (id2, name2) = u1, u2
+    elif len(mentions) == 1 and message.from_user:
+        u2 = await db.get_user_by_username(chat_id, mentions[0])
+        if u2 and u2[0] != message.from_user.id:
+            id1, name1 = message.from_user.id, _display_name(
+                message.from_user.username, message.from_user.full_name
+            )
+            id2, name2 = u2
+    elif message.reply_to_message and message.reply_to_message.from_user and message.from_user:
+        u1 = message.from_user
+        u2 = message.reply_to_message.from_user
+        if u1.id != u2.id and u2.id != me.id:
+            id1, name1 = u1.id, _display_name(u1.username, u1.full_name)
+            id2, name2 = u2.id, _display_name(u2.username, u2.full_name)
+
+    if id1 is None or id2 is None:
+        pair = await db.get_two_random_users(chat_id, exclude_ids=(me.id,))
+        if len(pair) < 2:
+            await message.reply("🕵️‍♂️ Маловато людей в базе чата — попишите сначала пару сообщений или тегните @двух кентов!")
+            return
+        (id1, name1), (id2, name2) = pair[0], pair[1]
+
+    context = await db.get_user_context(chat_id, id1, id2, limit=16)
+    dm_messages = await brain.generate_fake_dm(name1, name2, context)
+    ava1 = await _fetch_avatar_bytes(bot, id1)
+    ava2 = await _fetch_avatar_bytes(bot, id2)
+    shot = generate_fake_dm_screenshot(ava1, name1, ava2, name2, dm_messages)
+
+    await message.answer_photo(
+        photo=BufferedInputFile(shot, filename="leak_dm.png"),
+        caption=f"🕵️‍♂️ <b>СЛИВ ЛИЧКИ:</b> {html.escape(name1)} ↔️ {html.escape(name2)}",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("рожа", "ава", "roast_ava"))
+async def cmd_roast_avatar(
+    message: Message, bot: Bot, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    target_user = (
+        message.reply_to_message.from_user
+        if message.reply_to_message and message.reply_to_message.from_user
+        else message.from_user
+    )
+    if not target_user:
+        return
+
+    name = _display_name(target_user.username, target_user.full_name)
+    avatar_bytes = await _fetch_avatar_bytes(bot, target_user.id)
+    if not avatar_bytes:
+        await message.reply(
+            f"🕵️‍♂️ У {html.escape(name)} даже аватарки нет (или скрыта приватностью — стыдно показывать?).",
+            parse_mode="HTML",
+        )
+        return
+
+    roast = await brain.roast_avatar(name, avatar_bytes)
+    await message.answer_photo(
+        photo=BufferedInputFile(avatar_bytes, filename="ava.jpg"),
+        caption=f"👀 <b>РАЗБОР АВЫ // {html.escape(name)}</b>\n\n{html.escape(roast)}",
+        parse_mode="HTML",
+        reply_to_message_id=(
+            message.reply_to_message.message_id
+            if message.reply_to_message
+            else message.message_id
+        ),
+    )
+
+
+@router.message(Command("разбор", "скрин", "фото", "roast_pic"))
+async def cmd_roast_photo(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    target_msg = message.reply_to_message if message.reply_to_message else message
+    file_id: Optional[str] = None
+    mime_type = "image/jpeg"
+
+    if target_msg.photo:
+        file_id = target_msg.photo[-1].file_id
+        mime_type = "image/jpeg"
+    elif (
+        target_msg.sticker
+        and not target_msg.sticker.is_animated
+        and not target_msg.sticker.is_video
+    ):
+        file_id = target_msg.sticker.file_id
+        mime_type = "image/webp"
+    elif (
+        target_msg.document
+        and target_msg.document.mime_type
+        and target_msg.document.mime_type.startswith("image/")
+    ):
+        file_id = target_msg.document.file_id
+        mime_type = target_msg.document.mime_type
+
+    if not file_id:
+        await message.reply(
+            "🔍 Реплайни <code>/разбор</code> на любую фотку, скриншот или обычный стикер (или отправь фото с подписью <code>/разбор</code>)!",
+            parse_mode="HTML",
+        )
+        return
+
+    buf = io.BytesIO()
+    await bot.download(file_id, destination=buf)
+    image_bytes = buf.getvalue()
+    if not image_bytes:
+        await message.reply("Не удалось скачать картинку из Telegram.")
+        return
+
+    author = target_msg.from_user or message.from_user
+    author_name = (
+        _display_name(author.username, author.full_name) if author else "Неизвестный"
+    )
+    caption = (target_msg.caption or "").strip() if target_msg is not message else ""
+    parts = (message.text or message.caption or "").split(maxsplit=1)
+    user_question = parts[1].strip() if len(parts) > 1 else ""
+
+    context = (
+        await db.get_user_context(message.chat.id, author.id, limit=15)
+        if author
+        else []
+    )
+    roast = await brain.roast_photo(
+        author_name=author_name,
+        image_bytes=image_bytes,
+        caption=caption,
+        user_question=user_question,
+        context_messages=context,
+        mime_type=mime_type,
+    )
+    await message.reply(
+        f"🔍 <b>РАЗБОР КАРТИНКИ // {html.escape(author_name)}</b>\n\n{html.escape(roast)}",
+        parse_mode="HTML",
+        reply_to_message_id=target_msg.message_id,
+    )
+
+
+@router.message(Command("топ", "top"))
+async def cmd_top(message: Message, db: Database) -> None:
+    board = await db.get_chat_leaderboard(message.chat.id)
+    total_cases, total_quotes = await db.get_chat_summary_stats(message.chat.id)
+
+    def _fmt_list(items: list[tuple[str, int]], unit: str) -> str:
+        if not items:
+            return "  <i>пока пусто</i>"
+        medals = ["🥇", "🥈", "🥉"]
+        return "\n".join(
+            f"  {medals[i]} {html.escape(name)} — <b>{val}</b> {unit}"
+            for i, (name, val) in enumerate(items)
+        )
+
+    text = (
+        "🏆 <b>ДОСКА ПОЗОРА И БОГАЧЕЙ ЧАТА</b>\n\n"
+        "⚖️ <b>Рецидивисты (ходки):</b>\n"
+        f"{_fmt_list(board['convictions'], 'суд.')}\n\n"
+        "🤡 <b>Главные пиздаболы:</b>\n"
+        f"{_fmt_list(board['bs'], 'раз')}\n\n"
+        "💰 <b>Олигархи (баллы на взятки):</b>\n"
+        f"{_fmt_list(board['points'], 'б.')}\n\n"
+        "💬 <b>Золотой цитатник (мемы):</b>\n"
+        f"{_fmt_list(board['quotes'], 'цит.')}\n\n"
+        f"📊 <i>Всего в чате: {total_cases} суд. | {total_quotes} сохр. цитат</i>"
+    )
+    await message.reply(text, parse_mode="HTML")
+
+
+@router.message(Command("газета", "news", "чп"))
+async def cmd_newspaper(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    context = await db.get_recent_context_with_ids(chat_id, limit=25)
+    if not context:
+        await message.reply("📰 В чате пока пусто — нечего печатать в газету!")
+        return
+
+    content = await brain.generate_newspaper_content(
+        [{"username": str(m["username"]), "text": str(m["text"])} for m in context]
+    )
+
+    hero_id: Optional[int] = None
+    hero_norm = content.hero_name.lstrip("@").lower()
+    for m in reversed(context):
+        uname = str(m["username"]).lstrip("@").lower()
+        if uname == hero_norm or hero_norm in uname:
+            hero_id = int(m["user_id"])
+            break
+
+    ava_bytes = await _fetch_avatar_bytes(bot, hero_id) if hero_id else None
+    img = generate_newspaper(
+        hero_avatar_bytes=ava_bytes,
+        hero_name=content.hero_name,
+        headline=content.headline,
+        summary=content.summary,
+        quote=content.quote,
+    )
+    await message.answer_photo(
+        photo=BufferedInputFile(img, filename="newspaper.png"),
+        caption="📰 <b>Свежий выпуск «ВЕЧЕРНИЙ ПИЗДЁЖ»!</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("шип", "свадьба", "ship"))
+async def cmd_ship(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    me = await bot.get_me()
+
+    if message.reply_to_message and message.reply_to_message.from_user and message.from_user:
+        u1 = message.from_user
+        u2 = message.reply_to_message.from_user
+        if u1.id == u2.id:
+            await message.reply("💍 Жениться на самом себе нельзя, ищи кента или реплайни на бота!")
+            return
+        id1, name1 = u1.id, _display_name(u1.username, u1.full_name)
+        id2, name2 = u2.id, _display_name(u2.username, u2.full_name)
+    else:
+        raw_args = (message.text or "").split(maxsplit=1)
+        mentions = _extract_mentions(raw_args[1]) if len(raw_args) > 1 else []
+        resolved: list[tuple[int, str]] = []
+        bot_uname = (me.username or "").lower()
+        for m in mentions[:2]:
+            if bot_uname and m.lower() == bot_uname:
+                resolved.append((me.id, _display_name(me.username, me.full_name)))
+            else:
+                found = await db.get_user_by_username(chat_id, m)
+                if found:
+                    resolved.append((found[0], found[1]))
+
+        if len(resolved) == 2:
+            (id1, name1), (id2, name2) = resolved[0], resolved[1]
+            if id1 == id2:
+                await message.reply("💍 Женить человека на самом себе нельзя!")
+                return
+        elif len(resolved) == 1 and message.from_user:
+            id1, name1 = message.from_user.id, _display_name(
+                message.from_user.username, message.from_user.full_name
+            )
+            id2, name2 = resolved[0]
+            if id1 == id2:
+                await message.reply("💍 Жениться на самом себе нельзя!")
+                return
+        elif mentions:
+            await message.reply("💍 Не нашёл указанного участника в базе чата — пусть сначала напишет пару сообщений.")
+            return
+        else:
+            pair = await db.get_two_random_users(chat_id, exclude_ids=(me.id,))
+            if len(pair) < 2:
+                await message.reply("💍 В базе пока меньше двух участников — пообщайтесь чуть-чуть!")
+                return
+            (id1, name1), (id2, name2) = pair[0], pair[1]
+
+    context = await db.get_user_context(chat_id, id1, id2, limit=16)
+    reason = await brain.generate_marriage_reason(name1, name2, context)
+    ava1 = await _fetch_avatar_bytes(bot, id1)
+    ava2 = await _fetch_avatar_bytes(bot, id2)
+    cert = generate_marriage_cert(ava1, name1, ava2, name2, reason)
+
+    await message.answer_photo(
+        photo=BufferedInputFile(cert, filename="marriage.png"),
+        caption=(
+            f"💍 <b>ОБЪЯВЛЯЕМ ВАС МУЖЕМ И ЖЕНОЙ!</b>\n"
+            f"👰‍♀️🤵‍♂️ {html.escape(name1)} + {html.escape(name2)}\n"
+            f"<i>{html.escape(reason)}</i>"
+        ),
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("справка", "spravka", "psycho", "durka"))
+async def cmd_psych_note(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply(
+            "🏥 Реплайни <code>/справка</code> на шизовое сообщение, чтобы выписать направление в дурку.",
+            parse_mode="HTML",
+        )
+        return
+
+    target = message.reply_to_message
+    author = target.from_user
+    text = (target.text or target.caption or "").strip()
+    if not text:
+        await message.reply("Там даже текста нет — пациент молчит и пускает слюни.")
+        return
+
+    chat_id = message.chat.id
+    author_name = _display_name(author.username, author.full_name)
+    await db.upsert_user(chat_id, author.id, author.username or "", author.full_name)
+
+    context = await db.get_user_context(chat_id, author.id, limit=15)
+    note = await brain.analyze_psych_note(author_name, text, context)
+    avatar_bytes = await _fetch_avatar_bytes(bot, author.id)
+    img = generate_psych_note(avatar_bytes, author_name, note.diagnosis, note.recipe)
+
+    await message.answer_photo(
+        photo=BufferedInputFile(img, filename="spravka.png"),
+        caption=f"🏥 <b>Выписка из ПНД №69 для {html.escape(author_name)}</b>",
+        parse_mode="HTML",
+        reply_to_message_id=target.message_id,
+    )
+
+
+@router.message(Command("срач", "бой", "fight"))
+async def cmd_fight(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    chat_id = message.chat.id
+    context = await db.get_recent_context_with_ids(chat_id, limit=15)
+    distinct_speakers = {str(m["username"]) for m in context}
+    if len(distinct_speakers) < 2:
+        await message.reply("🥊 Маловато бойцов в последних сообщениях — дайте им сначала посраться!")
+        return
+
+    res = await brain.commentate_fight(context)
+
+    loser_id: Optional[int] = None
+    loser_norm = res.loser_name.lstrip("@").lower()
+    for m in reversed(context):
+        uname = str(m["username"]).lstrip("@").lower()
+        if uname == loser_norm or loser_norm in uname:
+            loser_id = int(m["user_id"])
+            break
+
+    punish_note = ""
+    if loser_id:
+        await db.set_curse(chat_id, loser_id, "parrot", 3)
+        punish_note = f"\n🦜 <i>{html.escape(res.loser_name)} отправляется в режим клоуна на 3 мин.!</i>"
+
+    text = (
+        f"🥊 <b>ОКТАГОН ЧАТА // СЧЁТ {html.escape(res.score)}</b>\n"
+        f"🏆 <b>Победитель:</b> {html.escape(res.winner_name)}\n"
+        f"💀 <b>Попущен:</b> {html.escape(res.loser_name)}\n\n"
+        f"{html.escape(res.commentary)}"
+        f"{punish_note}"
+    )
+    await message.reply(text, parse_mode="HTML")
+
+
+def _quote_keyboard(
+    quote_id: int,
+    saved: bool = False,
+    sticker_added: bool = False,
+    pack_name: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    save_label = "✅ В цитатнике" if saved else "💾 В цитатник"
+    stick_label = "✅ В стикерпаке" if sticker_added else "🎭 В стикерпак"
+    row1 = [
+        InlineKeyboardButton(text=save_label, callback_data=f"qsave:{quote_id}"),
+        InlineKeyboardButton(text=stick_label, callback_data=f"qstick:{quote_id}"),
+    ]
+    row2 = [InlineKeyboardButton(text="📩 Себе в ЛС", callback_data=f"qdm:{quote_id}")]
+    if pack_name:
+        row2.append(
+            InlineKeyboardButton(
+                text="🧩 Открыть стикерпак",
+                url=f"https://t.me/addstickers/{pack_name}",
+            )
+        )
+    return InlineKeyboardMarkup(inline_keyboard=[row1, row2])
+
+
+def _build_sticker_pack_name(chat_id: int, pack_index: int, bot_username: str) -> str:
+    prefix = f"qm{abs(chat_id)}" if chat_id < 0 else f"q{chat_id}"
+    suffix = f"_by_{bot_username}"
+    mid = f"_{pack_index}" if pack_index > 1 else ""
+    base = f"{prefix}{mid}"[: max(1, 64 - len(suffix))]
+    return f"{base}{suffix}"
+
+
+def _quotes_nav_keyboard(
+    target_uid: int,
+    index: int,
+    total: int,
+    quote_id: int,
+    pack_name: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    nav_row: list[InlineKeyboardButton] = []
+    if total > 1:
+        prev_idx = (index - 1) % total
+        next_idx = (index + 1) % total
+        nav_row.append(
+            InlineKeyboardButton(text="⬅️", callback_data=f"qpage:{target_uid}:{prev_idx}")
+        )
+        nav_row.append(
+            InlineKeyboardButton(text=f"{index + 1}/{total}", callback_data="qnoop")
+        )
+        nav_row.append(
+            InlineKeyboardButton(text="➡️", callback_data=f"qpage:{target_uid}:{next_idx}")
+        )
+
+    action_row = [
+        InlineKeyboardButton(text="📩 В ЛС", callback_data=f"qdm:{quote_id}"),
+        InlineKeyboardButton(text="🗑", callback_data=f"qdel:{target_uid}:{quote_id}"),
+    ]
+    if pack_name:
+        action_row.append(
+            InlineKeyboardButton(
+                text="🎭 Стикерпак",
+                url=f"https://t.me/addstickers/{pack_name}",
+            )
+        )
+    rows = [nav_row, action_row] if nav_row else [action_row]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("цитата", "quote", "рандом", "random_quote"))
+async def cmd_quote(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    sticker_bytes: Optional[bytes] = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target = message.reply_to_message
+        author = target.from_user
+        text = (target.text or target.caption or "").strip()
+        if not text and target.sticker:
+            dl_id = None
+            if not target.sticker.is_animated and not target.sticker.is_video:
+                dl_id = target.sticker.file_id
+            elif target.sticker.thumbnail:
+                dl_id = target.sticker.thumbnail.file_id
+            if dl_id:
+                try:
+                    stream = io.BytesIO()
+                    await bot.download(dl_id, destination=stream)
+                    sticker_bytes = stream.getvalue()
+                except Exception:
+                    sticker_bytes = None
+            if sticker_bytes:
+                text = f"[стикер {target.sticker.emoji or ''}]".strip()
+        elif not text and target.photo:
+            try:
+                stream = io.BytesIO()
+                await bot.download(target.photo[-1].file_id, destination=stream)
+                sticker_bytes = stream.getvalue()
+            except Exception:
+                sticker_bytes = None
+            if sticker_bytes:
+                text = "[фото]"
+        if not text:
+            await message.reply("Там нет текста, фото или подходящего стикера — нечего увековечивать.")
+            return
+        author_id = author.id
+        author_name = _display_name(author.username, author.full_name)
+        reply_to_id = target.message_id
+    else:
+        args = (message.text or "").split()[1:]
+        mentions = [a for a in args if a.startswith("@")]
+        target_uid: Optional[int] = None
+        if mentions:
+            found = await db.get_user_by_username(chat_id, mentions[0])
+            if not found:
+                await message.reply(f"🤷‍♂️ Не нашёл {html.escape(mentions[0])} в базе чата.", parse_mode="HTML")
+                return
+            target_uid = found[0]
+
+        entry = await db.get_random_quote_entry(chat_id, user_id=target_uid)
+        if not entry:
+            await message.reply("🤷‍♂️ В базе пока маловато цитат — пообщайтесь чуть-чуть!")
+            return
+        author_id, author_name, text = entry
+        reply_to_id = message.message_id
+
+    avatar_bytes = await _fetch_avatar_bytes(bot, author_id)
+    card = generate_quote_card(avatar_bytes, author_name, text, sticker_bytes=sticker_bytes)
+    sent = await message.answer_photo(
+        photo=BufferedInputFile(card, filename="quote.png"),
+        reply_to_message_id=reply_to_id,
+    )
+    if sent.photo:
+        file_id = sent.photo[-1].file_id
+        qid = await db.save_quote_cache(
+            chat_id=chat_id,
+            author_id=author_id,
+            author_name=author_name,
+            text=text,
+            file_id=file_id,
+            saved_by=message.from_user.id if message.from_user else 0,
+            is_saved=False,
+        )
+        pack = await db.get_latest_sticker_pack(chat_id)
+        try:
+            await sent.edit_reply_markup(
+                reply_markup=_quote_keyboard(
+                    qid,
+                    saved=False,
+                    sticker_added=False,
+                    pack_name=str(pack["pack_name"]) if pack else None,
+                )
+            )
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data == "qnoop")
+async def cb_quote_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("qsave:"))
+async def cb_quote_save(callback: CallbackQuery, db: Database) -> None:
+    if not callback.data or not callback.from_user:
+        return
+    qid = int(callback.data.split(":", 1)[1])
+    found, already, q = await db.mark_quote_saved(qid, callback.from_user.id)
+    if not found or not q:
+        await callback.answer("Цитата не найдена в кэше.", show_alert=True)
+        return
+    if already:
+        await callback.answer("✅ Эта цитата уже сохранена в цитатнике!")
+        return
+
+    pack = await db.get_latest_sticker_pack(int(q["chat_id"]))
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=_quote_keyboard(
+                    qid,
+                    saved=True,
+                    sticker_added=bool(q["sticker_added"]),
+                    pack_name=str(pack["pack_name"]) if pack else None,
+                )
+            )
+        except Exception:
+            pass
+    await callback.answer("💾 Сохранено в цитатник! Смотреть: /цитаты")
+
+
+@router.callback_query(F.data.startswith("qdm:"))
+async def cb_quote_dm(callback: CallbackQuery, bot: Bot, db: Database) -> None:
+    if not callback.data or not callback.from_user:
+        return
+    qid = int(callback.data.split(":", 1)[1])
+    q = await db.get_quote_by_id(qid)
+    if not q:
+        await callback.answer("Цитата не найдена.", show_alert=True)
+        return
+    try:
+        await bot.send_photo(
+            chat_id=callback.from_user.id,
+            photo=str(q["file_id"]),
+            caption=f"💬 <b>{html.escape(str(q['author_name']))}</b>:\n«{html.escape(str(q['text'])[:300])}»",
+            parse_mode="HTML",
+        )
+        await callback.answer("📩 Отправил в личку — можешь переслать в Избранное!")
+    except Exception:
+        await callback.answer(
+            "Сначала нажми /start у меня в личке, чтобы я мог присылать туда цитаты!",
+            show_alert=True,
+        )
+
+
+@router.callback_query(F.data.startswith("qstick:"))
+async def cb_quote_sticker(callback: CallbackQuery, bot: Bot, db: Database) -> None:
+    if not callback.data or not callback.from_user or not callback.message:
+        return
+    qid = int(callback.data.split(":", 1)[1])
+    q = await db.get_quote_by_id(qid)
+    if not q:
+        await callback.answer("Цитата не найдена.", show_alert=True)
+        return
+
+    chat_id = int(q["chat_id"])
+    pack = await db.get_latest_sticker_pack(chat_id)
+    if pack and not await db.try_claim_quote_sticker(qid):
+        await callback.answer("🎭 Эта цитата уже добавлена в стикерпак чата!", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=_quote_keyboard(
+                    qid,
+                    saved=bool(q["is_saved"]),
+                    sticker_added=True,
+                    pack_name=str(pack["pack_name"]),
+                )
+            )
+        except Exception:
+            pass
+        return
+    if pack is None and not await db.try_claim_quote_sticker(qid):
+        await callback.answer("🎭 Эта цитата уже добавляется!", show_alert=True)
+        return
+
+    await callback.answer("🎭 Добавляю в стикерпак...")
+    buf = io.BytesIO()
+    await bot.download(str(q["file_id"]), destination=buf)
+    sticker_png = quote_image_to_sticker_png(buf.getvalue())
+    sticker = InputSticker(
+        sticker=BufferedInputFile(sticker_png, filename="quote.png"),
+        format="static",
+        emoji_list=["💬"],
+    )
+
+    me = await bot.get_me()
+    bot_username = me.username or "tribunal_bot"
+    chat_title = (getattr(callback.message.chat, "title", None) or "Чат").strip()[:40]
+
+    pack_name: str
+    try:
+        if pack is None:
+            pack_index = 1
+            pack_name = _build_sticker_pack_name(chat_id, pack_index, bot_username)
+            pack_title = f"Цитаты: {chat_title} (@{bot_username})"[:64]
+            await bot.create_new_sticker_set(
+                user_id=callback.from_user.id,
+                name=pack_name,
+                title=pack_title,
+                stickers=[sticker],
+                sticker_format="static",
+            )
+            await db.upsert_sticker_pack(
+                chat_id, pack_index, pack_name, callback.from_user.id, 1
+            )
+        else:
+            pack_index = int(pack["pack_index"])
+            pack_name = str(pack["pack_name"])
+            owner_id = int(pack["owner_id"])
+            count = int(pack["sticker_count"])
+            try:
+                await bot.add_sticker_to_set(
+                    user_id=owner_id,
+                    name=pack_name,
+                    sticker=sticker,
+                )
+                await db.upsert_sticker_pack(
+                    chat_id, pack_index, pack_name, owner_id, count + 1
+                )
+            except Exception as exc:
+                if "STICKERS_TOO_MUCH" in str(exc) or count >= 120:
+                    pack_index += 1
+                    pack_name = _build_sticker_pack_name(chat_id, pack_index, bot_username)
+                    pack_title = f"Цитаты: {chat_title} #{pack_index}"[:64]
+                    await bot.create_new_sticker_set(
+                        user_id=callback.from_user.id,
+                        name=pack_name,
+                        title=pack_title,
+                        stickers=[sticker],
+                        sticker_format="static",
+                    )
+                    await db.upsert_sticker_pack(
+                        chat_id, pack_index, pack_name, callback.from_user.id, 1
+                    )
+                else:
+                    raise
+
+        await db.mark_quote_saved(qid, callback.from_user.id)
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=_quote_keyboard(
+                    qid,
+                    saved=True,
+                    sticker_added=True,
+                    pack_name=pack_name,
+                )
+            )
+        except Exception:
+            pass
+    except Exception as exc:
+        await db.unclaim_quote_sticker(qid)
+        await callback.message.answer(
+            f"❌ Не удалось добавить стикер: <code>{html.escape(str(exc)[:180])}</code>",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("цитаты", "цитатник", "quotes"))
+async def cmd_saved_quotes(message: Message, db: Database) -> None:
+    chat_id = message.chat.id
+    args = (message.text or "").split()[1:]
+    target_uid = 0
+    header_name = "чата"
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        target_uid = u.id
+        header_name = _display_name(u.username, u.full_name)
+    elif args and args[0].startswith("@"):
+        found = await db.get_user_by_username(chat_id, args[0])
+        if not found:
+            await message.reply(f"🤷‍♂️ Не нашёл {html.escape(args[0])} в базе чата.", parse_mode="HTML")
+            return
+        target_uid, header_name = found
+    elif args and args[0].lower() in ("чат", "все", "all", "chat"):
+        target_uid = 0
+        header_name = "чата"
+    elif message.from_user:
+        user_quotes = await db.get_saved_quotes(chat_id, author_id=message.from_user.id, limit=50)
+        if user_quotes:
+            target_uid = message.from_user.id
+            header_name = _display_name(message.from_user.username, message.from_user.full_name)
+        else:
+            target_uid = 0
+            header_name = "чата"
+
+    quotes = await db.get_saved_quotes(
+        chat_id, author_id=target_uid if target_uid != 0 else None, limit=50
+    )
+    if not quotes:
+        await message.reply(
+            "📚 В цитатнике пока пусто!\n"
+            "Сделай <code>/цитата</code> (реплаем на сообщение) и нажми «💾 В цитатник» или «🎭 В стикерпак».",
+            parse_mode="HTML",
+        )
+        return
+
+    q = quotes[0]
+    pack = await db.get_latest_sticker_pack(chat_id)
+    pack_name = str(pack["pack_name"]) if pack else None
+    caption = (
+        f"📚 <b>Цитатник {html.escape(header_name)}</b> (1/{len(quotes)})\n"
+        f"✍️ Автор: {html.escape(str(q['author_name']))}"
+    )
+    await message.answer_photo(
+        photo=str(q["file_id"]),
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=_quotes_nav_keyboard(
+            target_uid=target_uid,
+            index=0,
+            total=len(quotes),
+            quote_id=int(q["id"]),
+            pack_name=pack_name,
+        ),
+    )
+
+
+@router.callback_query(F.data.startswith("qpage:"))
+async def cb_quotes_page(callback: CallbackQuery, db: Database) -> None:
+    if not callback.data or not callback.message:
+        return
+    _, uid_raw, idx_raw = callback.data.split(":", 2)
+    target_uid = int(uid_raw)
+    idx = int(idx_raw)
+    chat_id = callback.message.chat.id
+    quotes = await db.get_saved_quotes(
+        chat_id, author_id=target_uid if target_uid != 0 else None, limit=50
+    )
+    if not quotes:
+        await callback.answer("Цитаты не найдены.", show_alert=True)
+        return
+
+    idx = idx % len(quotes)
+    q = quotes[idx]
+    pack = await db.get_latest_sticker_pack(chat_id)
+    pack_name = str(pack["pack_name"]) if pack else None
+    label = str(q["author_name"]) if target_uid != 0 else "чата"
+    caption = (
+        f"📚 <b>Цитатник {html.escape(label)}</b> ({idx + 1}/{len(quotes)})\n"
+        f"✍️ Автор: {html.escape(str(q['author_name']))}"
+    )
+    try:
+        await callback.message.edit_media(
+            media=InputMediaPhoto(
+                media=str(q["file_id"]),
+                caption=caption,
+                parse_mode="HTML",
+            ),
+            reply_markup=_quotes_nav_keyboard(
+                target_uid=target_uid,
+                index=idx,
+                total=len(quotes),
+                quote_id=int(q["id"]),
+                pack_name=pack_name,
+            ),
+        )
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("qdel:"))
+async def cb_quote_delete(callback: CallbackQuery, bot: Bot, db: Database) -> None:
+    if not callback.data or not callback.from_user or not callback.message:
+        return
+    _, uid_raw, qid_raw = callback.data.split(":", 2)
+    target_uid = int(uid_raw)
+    qid = int(qid_raw)
+    chat_id = callback.message.chat.id
+
+    q = await db.get_quote_by_id(qid)
+    if not q or not q["is_saved"]:
+        await callback.answer("Цитата уже удалена.", show_alert=True)
+        return
+
+    uid = callback.from_user.id
+    allowed = is_root_user(callback.from_user) or uid in (int(q["author_id"]), int(q["saved_by"]))
+    if not allowed:
+        try:
+            m = await bot.get_chat_member(chat_id, uid)
+            allowed = m.status in ("creator", "administrator")
+        except Exception:
+            allowed = False
+    if not allowed:
+        await callback.answer("Удалить может автор цитаты, сохранивший или админ.", show_alert=True)
+        return
+
+    await db.delete_saved_quote(qid)
+    quotes = await db.get_saved_quotes(
+        chat_id, author_id=target_uid if target_uid != 0 else None, limit=50
+    )
+    if not quotes:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await callback.answer("🗑 Удалено! В этом цитатнике больше нет цитат.")
+        return
+
+    q0 = quotes[0]
+    pack = await db.get_latest_sticker_pack(chat_id)
+    pack_name = str(pack["pack_name"]) if pack else None
+    label = str(q0["author_name"]) if target_uid != 0 else "чата"
+    caption = (
+        f"📚 <b>Цитатник {html.escape(label)}</b> (1/{len(quotes)})\n"
+        f"✍️ Автор: {html.escape(str(q0['author_name']))}"
+    )
+    try:
+        await callback.message.edit_media(
+            media=InputMediaPhoto(
+                media=str(q0["file_id"]),
+                caption=caption,
+                parse_mode="HTML",
+            ),
+            reply_markup=_quotes_nav_keyboard(
+                target_uid=target_uid,
+                index=0,
+                total=len(quotes),
+                quote_id=int(q0["id"]),
+                pack_name=pack_name,
+            ),
+        )
+    except Exception:
+        pass
+    await callback.answer("🗑 Цитата удалена из цитатника.")
+
+
+@router.callback_query(F.data.startswith("qopen:"))
+async def cb_quote_open(callback: CallbackQuery, db: Database) -> None:
+    if not callback.data or not callback.message:
+        return
+    target_uid = int(callback.data.split(":", 1)[1])
+    chat_id = callback.message.chat.id
+    quotes = await db.get_saved_quotes(chat_id, author_id=target_uid, limit=50)
+    if not quotes:
+        await callback.answer("Сохранённых цитат пока нет.", show_alert=True)
+        return
+    q = quotes[0]
+    pack = await db.get_latest_sticker_pack(chat_id)
+    pack_name = str(pack["pack_name"]) if pack else None
+    caption = (
+        f"📚 <b>Цитатник {html.escape(str(q['author_name']))}</b> (1/{len(quotes)})\n"
+        f"✍️ Автор: {html.escape(str(q['author_name']))}"
+    )
+    await callback.message.answer_photo(
+        photo=str(q["file_id"]),
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=_quotes_nav_keyboard(
+            target_uid=target_uid,
+            index=0,
+            total=len(quotes),
+            quote_id=int(q["id"]),
+            pack_name=pack_name,
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(Command("переобулся", "flipflop", "pereobulsya"))
+async def cmd_flipflop(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply(
+            "👟 Реплайни <code>/переобулся</code> на громкое заявление кента — поищу компромат в архиве.",
+            parse_mode="HTML",
+        )
+        return
+
+    target = message.reply_to_message
+    author = target.from_user
+    text = (target.text or target.caption or "").strip()
+    if not text:
+        await message.reply("Там даже текста нет, не с чем сравнивать.")
+        return
+
+    chat_id = message.chat.id
+    author_name = _display_name(author.username, author.full_name)
+    await db.upsert_user(chat_id, author.id, author.username or "", author.full_name)
+
+    recent_archive = await db.get_user_message_archive(
+        chat_id, author.id, exclude_text=text, limit=30
+    )
+    saved_archive = await db.get_user_saved_quote_texts(
+        chat_id, author.id, exclude_text=text, limit=15
+    )
+    archive = list(dict.fromkeys([*saved_archive, *recent_archive]))
+    roast = await brain.detect_flipflop(author_name, text, archive)
+    await message.reply(
+        f"👟 <b>ДЕТЕКТОР ПЕРЕОБУВАНИЯ // {html.escape(author_name)}</b>\n\n{html.escape(roast)}",
+        parse_mode="HTML",
+        reply_to_message_id=target.message_id,
+    )
+
+
+@router.message(Command("пиздеж", "пиздёж", "перевод", "bs"))
+async def cmd_bs_translate(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply(
+            "🤡 Реплайни <code>/пиздеж</code> на чьё-то сообщение, чтобы перевести на человеческий.",
+            parse_mode="HTML",
+        )
+        return
+
+    target = message.reply_to_message
+    author = target.from_user
+    text = (target.text or target.caption or "").strip()
+    if not text:
+        await message.reply("Там даже текста нет, переводить нечего.")
+        return
+
+    chat_id = message.chat.id
+    author_name = _display_name(author.username, author.full_name)
+    await db.upsert_user(chat_id, author.id, author.username or "", author.full_name)
+    await db.increment_bs(chat_id, author.id)
+
+    context = await db.get_user_context(chat_id, author.id, limit=12)
+    translation = await brain.translate_bs(author_name, text, context)
+
+    await message.reply(
+        f"🤡 <b>Перевод с пиздабольского ({html.escape(author_name)}):</b>\n"
+        f"<i>{html.escape(translation)}</i>",
+        parse_mode="HTML",
+        reply_to_message_id=target.message_id,
+    )
+
+
+@router.message(Command("фактчек", "factcheck", "пруф", "факт"))
+async def cmd_factcheck(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    arg_claim = parts[1].strip() if len(parts) > 1 else ""
+
+    if message.reply_to_message:
+        target = message.reply_to_message
+        claim = (target.text or target.caption or arg_claim).strip()
+        author = target.from_user
+        author_name = (
+            _display_name(author.username, author.full_name) if author else "Участник"
+        )
+        reply_id = target.message_id
+    else:
+        claim = arg_claim
+        author = message.from_user
+        author_name = (
+            _display_name(author.username, author.full_name) if author else "Участник"
+        )
+        reply_id = message.message_id
+
+    if not claim:
+        await message.reply(
+            "🔎 Реплайни <code>/фактчек</code> на спорное утверждение или напиши: <code>/фактчек правда ли, что...</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    context = await db.get_recent_context(message.chat.id, limit=10)
+    verdict, explanation = await brain.fact_check(claim, author_name, context)
+    emoji = {"ПРАВДА": "✅", "ПИЗДЁЖ": "❌", "ЧАСТИЧНО": "⚠️", "СПОРНО": "🤔"}.get(
+        verdict, "🔎"
+    )
+    await message.reply(
+        f"🔎 <b>ФАКТЧЕК // {emoji} {html.escape(verdict)}</b>\n"
+        f"📌 <i>«{html.escape(claim[:200])}»</i>\n\n"
+        f"{html.escape(explanation)}",
+        parse_mode="HTML",
+        reply_to_message_id=reply_id,
+    )
+
+
+@router.message(Command("полиграф", "polygraph"))
+async def cmd_polygraph(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply(
+            "📈 Реплайни <code>/полиграф</code> на отмазку, чтобы проверить на пиздёж.",
+            parse_mode="HTML",
+        )
+        return
+
+    target = message.reply_to_message
+    author = target.from_user
+    text = (target.text or target.caption or "").strip()
+    if not text:
+        await message.reply("Нужен текст, чтобы подключить датчики к этому пиздаболу.")
+        return
+
+    chat_id = message.chat.id
+    author_name = _display_name(author.username, author.full_name)
+    await db.upsert_user(chat_id, author.id, author.username or "", author.full_name)
+
+    context = await db.get_user_context(chat_id, author.id, limit=12)
+    result = await brain.analyze_polygraph(author_name, text, context)
+    if result.lie_percent >= 65:
+        await db.increment_bs(chat_id, author.id)
+
+    chart = generate_polygraph(author_name, result.lie_percent)
+    caption = (
+        f"📈 <b>ЭКСПЕРТИЗА ПОЛИГРАФА // {html.escape(author_name)}</b>\n"
+        f"🎯 <b>Вероятность пиздежа:</b> {result.lie_percent}%\n\n"
+        f"{html.escape(result.verdict)}"
+    )
+    await message.answer_photo(
+        photo=BufferedInputFile(chart, filename="polygraph.png"),
+        caption=caption,
+        parse_mode="HTML",
+        reply_to_message_id=target.message_id,
+    )
+
+
+@router.message(Command("дело", "dossier"))
+async def cmd_dossier(message: Message, db: Database) -> None:
+    target_user = (
+        message.reply_to_message.from_user
+        if message.reply_to_message and message.reply_to_message.from_user
+        else message.from_user
+    )
+    if not target_user:
+        return
+
+    chat_id = message.chat.id
+    await db.upsert_user(
+        chat_id, target_user.id, target_user.username or "", target_user.full_name
+    )
+    profile = await db.get_user_profile(chat_id, target_user.id)
+    if not profile:
+        return
+
+    quotes = await db.get_user_old_quotes(chat_id, target_user.id, limit=1)
+    extras = await db.get_user_dossier_extras(chat_id, target_user.id)
+    name = _display_name(profile.username, profile.full_name)
+    title_str = profile.title or "Чистый (пока что)"
+    if extras["title_left_min"] and profile.title:
+        title_str = f"{title_str} (ещё ~{extras['title_left_min']} мин.)"
+    last_art = profile.last_article or "Не привлекался"
+    quote_str = f"«{html.escape(quotes[0])}»" if quotes else "Компромата пока нет"
+
+    curse_line = ""
+    if extras["active_curse"]:
+        curse_label = "прослушка" if extras["active_curse"] == "wiretap" else "клоун-попугай"
+        curse_line = f"🪄 <b>Активное проклятие:</b> {curse_label} (~{extras['curse_left_min']} мин.)\n"
+
+    saved_cnt = int(extras["saved_quotes_count"])
+    prom_cnt = int(extras["promises_count"])
+    unlocked, locked = await db.get_user_achievements(chat_id, target_user.id)
+    total_ach = len(unlocked) + len(locked)
+    ach_preview = ", ".join(t for t, _ in unlocked[:3]) if unlocked else "пока нет"
+
+    text = (
+        f"🗂 <b>ЛИЧНОЕ ДЕЛО: {html.escape(name)}</b>\n"
+        f"🏷 <b>Погоняло:</b> {html.escape(title_str)}\n"
+        f"{curse_line}"
+        f"⚖️ <b>Судимостей (ходок):</b> {profile.convictions}\n"
+        f"🤡 <b>Пойман на пиздеже:</b> {profile.bs_caught} раз(а)\n"
+        f"💰 <b>Баллы (на взятки):</b> {profile.points}\n"
+        f"📚 <b>Цитат в цитатнике:</b> {saved_cnt} | 🤝 <b>Обещаний:</b> {prom_cnt}\n"
+        f"🏅 <b>Ачивки ({len(unlocked)}/{total_ach}):</b> {html.escape(ach_preview)}\n"
+        f"📜 <b>Последняя статья:</b> <code>{html.escape(last_art)}</code>\n"
+        f"💬 <b>Цитата из архива:</b> <i>{quote_str}</i>"
+    )
+    kb = None
+    if saved_cnt > 0:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=f"📚 Открыть цитатник ({saved_cnt})",
+                        callback_data=f"qopen:{target_user.id}",
+                    )
+                ]
+            ]
+        )
+    await message.reply(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.message(Command("ачивки", "достижения", "achievements"))
+async def cmd_achievements(message: Message, db: Database) -> None:
+    chat_id = message.chat.id
+    args = (message.text or "").split()[1:]
+    target_id: Optional[int] = None
+    name = ""
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        target_id = u.id
+        name = _display_name(u.username, u.full_name)
+        await db.upsert_user(chat_id, u.id, u.username or "", u.full_name)
+    elif args and args[0].startswith("@"):
+        found = await db.get_user_by_username(chat_id, args[0])
+        if not found:
+            await message.reply(f"🤷‍♂️ Не нашёл {html.escape(args[0])} в базе чата.", parse_mode="HTML")
+            return
+        target_id, name = found
+    elif message.from_user:
+        u = message.from_user
+        target_id = u.id
+        name = _display_name(u.username, u.full_name)
+        await db.upsert_user(chat_id, u.id, u.username or "", u.full_name)
+
+    if target_id is None:
+        return
+
+    unlocked, locked = await db.get_user_achievements(chat_id, target_id)
+    total = len(unlocked) + len(locked)
+    lines = [f"🏅 <b>АЧИВКИ: {html.escape(name)} ({len(unlocked)}/{total})</b>\n"]
+    if unlocked:
+        lines.append("<b>Открыто:</b>")
+        for t, d in unlocked:
+            lines.append(f"✅ <b>{html.escape(t)}</b> — {html.escape(d)}")
+    else:
+        lines.append("<i>Пока ни одной ачивки — пора нарушать или фармить /бонус!</i>")
+
+    if locked:
+        lines.append("\n<b>Ближайшие цели:</b>")
+        for t, d in locked[:4]:
+            lines.append(f"🔒 {html.escape(t)} — <i>{html.escape(d)}</i>")
+
+    await message.reply("\n".join(lines), parse_mode="HTML")
+
+
+@router.message(Command("болталка", "автоответ", "chatter", "reply_mode"))
+async def cmd_toggle_chatter(message: Message, bot: Bot, db: Database) -> None:
+    if not message.from_user:
+        return
+    chat_id = message.chat.id
+    if message.chat.type in ("group", "supergroup") and not is_root_user(message.from_user):
+        member = await bot.get_chat_member(chat_id, message.from_user.id)
+        if member.status not in ("administrator", "creator"):
+            await message.reply("⚖️ Переключать режим болталки могут только админы чата.")
+            return
+
+    args = (message.text or "").split()[1:]
+    arg = args[0].lower() if args else ""
+    if arg in ("on", "вкл", "1", "да"):
+        new_state = True
+    elif arg in ("off", "выкл", "0", "нет"):
+        new_state = False
+    else:
+        new_state = not await db.is_auto_reply_enabled(chat_id)
+
+    await db.set_auto_reply(chat_id, new_state)
+    if new_state:
+        await message.reply(
+            "🗣 <b>Режим болталки ВКЛЮЧЁН!</b> Теперь бот отвечает на реплаи к его сообщениям и @упоминания (выкл: <code>/болталка</code>).",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            "🔇 <b>Режим болталки ВЫКЛЮЧЕН!</b> Бот больше не лезет в ответы на реплаи и теги (вкл: <code>/болталка</code>).",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("статус", "status", "пинг"))
+async def cmd_status(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+
+    import os
+
+    chat_id = message.chat.id
+    t0 = time.monotonic()
+    cur = await db.conn.execute("SELECT COUNT(*) as cnt FROM messages WHERE chat_id = ?", (chat_id,))
+    row = await cur.fetchone()
+    msg_cnt = int(row["cnt"]) if row else 0
+    db_ms = int((time.monotonic() - t0) * 1000)
+
+    db_size_kb = 0
+    if db.path != ":memory:" and os.path.exists(db.path):
+        db_size_kb = int(os.path.getsize(db.path) / 1024)
+
+    treasury = await db.get_treasury(chat_id)
+    chatter_on = await db.is_auto_reply_enabled(chat_id)
+
+    args = (message.text or "").split()[1:]
+    do_ping = bool(args and args[0].lower() in ("тест", "test", "ping", "пинг"))
+    ping_lines: list[str] = []
+    if do_ping:
+        res = await brain.ping_models()
+        for m, ok, note in res:
+            ping_lines.append(f"  {'✅' if ok else '❌'} <code>{html.escape(m)}</code> — {html.escape(note)}")
+
+    rep = brain.get_status_report()
+    up = int(rep["uptime_sec"])
+    hrs, rem = divmod(up, 3600)
+    mins = rem // 60
+    uptime_str = f"{hrs}ч {mins}м" if hrs > 0 else f"{mins}м {up % 60}с"
+
+    def _fmt_model(m: str) -> str:
+        st = rep["stats"].get(m)
+        if not st:
+            return f"  ⚪ <code>{html.escape(m)}</code> — ещё не вызывалась"
+        ok_cnt = int(st["ok"])
+        err_cnt = int(st["err"])
+        last_ok = float(st["last_ok"])
+        last_err = float(st["last_err"])
+        last_msg = str(st["last_msg"])
+        if last_err > last_ok and last_err > 0:
+            ago = max(1, int((time.time() - last_err) // 60))
+            reason = "429 (лимит)" if "429" in last_msg else last_msg[:45]
+            icon = "🟠" if "429" in last_msg else "🔴"
+            return f"  {icon} <code>{html.escape(m)}</code> — ok:{ok_cnt} err:{err_cnt} ({html.escape(reason)}, {ago}м назад)"
+        return f"  🟢 <code>{html.escape(m)}</code> — ok:{ok_cnt} err:{err_cnt}"
+
+    models_lines = (
+        [_fmt_model(m) for m in rep["gemini_models"]]
+        + [_fmt_model(m) for m in rep["groq_models"]]
+        + [_fmt_model(m) for m in rep.get("openrouter_models", [])]
+    )
+    models_block = "\n".join(models_lines) if models_lines else "  🔴 Ключи API не заданы"
+
+    ping_block = ("\n\n<b>Живой пинг:</b>\n" + "\n".join(ping_lines)) if ping_lines else "\n\n<i>Для живой проверки квот: <code>/статус тест</code></i>"
+
+    await message.reply(
+        f"🩺 <b>СТАТУС БОТА</b>\n"
+        f"🟢 <b>Состояние:</b> работает | ⏱ <b>Аптайм:</b> {uptime_str}\n"
+        f"🗄 <b>БД:</b> {db_ms} мс ({db_size_kb} КБ) | 💬 Сообщ. (24ч): {msg_cnt}\n"
+        f"🏦 <b>Общак:</b> {treasury} б. | 🗣 <b>Болталка:</b> {'ВКЛ' if chatter_on else 'ВЫКЛ'}\n\n"
+        f"🧠 <b>Нейронки и лимиты:</b>\n{models_block}{ping_block}",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("игнорировать", "игнор", "ignore"))
+async def cmd_ignore(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    args = (message.text or "").split()[1:]
+    mentions = [a for a in args if a.startswith("@")]
+
+    target_id: Optional[int] = None
+    target_name = ""
+    target_obj: object = None
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        target_id = u.id
+        target_name = _display_name(u.username, u.full_name)
+        target_obj = u
+        await db.upsert_user(chat_id, u.id, u.username or "", u.full_name)
+    elif mentions:
+        found = await db.get_user_by_username(chat_id, mentions[0])
+        if not found:
+            await message.reply(f"🤷‍♂️ Не нашёл {html.escape(mentions[0])} в базе чата.", parse_mode="HTML")
+            return
+        target_id, target_name = found
+        target_obj = type("U", (), {"id": target_id, "username": target_name.lstrip("@")})()
+
+    if target_id is None:
+        ignored = await db.get_ignored_users(chat_id)
+        if ignored:
+            lst = "\n".join(f"• {html.escape(n)}" for n in ignored)
+            await message.reply(
+                f"🔇 <b>В тотальном игноре (кроме /суд):</b>\n{lst}\n\n"
+                f"<i>Чтобы добавить/снять — реплайни <code>/игнорировать</code> на юзера или укажи <code>@username</code>.</i>",
+                parse_mode="HTML",
+            )
+        else:
+            await message.reply(
+                "🔊 Список игнора пуст.\n"
+                "Реплайни <code>/игнорировать</code> на сообщение юзера или напиши <code>/игнорировать @username</code>.",
+                parse_mode="HTML",
+            )
+        return
+
+    me = await bot.get_me()
+    if target_id == me.id:
+        await message.reply("🤡 Себя я игнорировать не буду.")
+        return
+    if is_root_user(target_obj):
+        await message.reply("👑 Нельзя закинуть рут-админа в игнор!")
+        return
+
+    mode_arg = next((a.lower() for a in args if not a.startswith("@")), "")
+    if mode_arg in ("on", "вкл", "1", "да"):
+        new_state = True
+    elif mode_arg in ("off", "выкл", "0", "нет"):
+        new_state = False
+    else:
+        new_state = not await db.is_user_ignored(chat_id, target_id)
+
+    await db.set_user_ignored(chat_id, target_id, new_state)
+    if new_state:
+        await message.reply(
+            f"🔇 <b>{html.escape(target_name)} отправлен в тотальный игнор!</b>\n"
+            f"Бот больше не реагирует на него (работает только <code>/суд</code>). Снять: <code>/игнорировать</code>.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f"🔊 <b>{html.escape(target_name)} вытащен из игнора!</b> Бот снова его видит.",
+            parse_mode="HTML",
+        )
+
+
+async def _adjust_target_points(
+    message: Message, bot: Bot, db: Database, sign: int
+) -> None:
+    if not message.from_user or not is_root_user(message.from_user):
+        cmd_name = "/выдать" if sign > 0 else "/списать"
+        await message.reply(f"🔒 Команда <code>{cmd_name}</code> доступна только рут-админу бота.", parse_mode="HTML")
+        return
+    chat_id = message.chat.id
+    args = (message.text or "").split()[1:]
+    amount: Optional[int] = None
+    for a in args:
+        if a.isdigit():
+            amount = int(a)
+            break
+
+    if not amount or amount <= 0 or amount > 100000:
+        verb = "выдать" if sign > 0 else "списать"
+        await message.reply(
+            f"💰 Укажи сумму (1..100000): <code>/{verb} @user 100</code>, реплаем <code>/{verb} 100</code> или <code>/{verb} общак 100</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    delta = amount * sign
+    if any(a.lower() in ("общак", "казна", "treasury") for a in args):
+        new_t = await db.adjust_treasury(chat_id, delta)
+        action_word = "пополнен на" if sign > 0 else "уменьшен на"
+        await message.reply(
+            f"🏦 Общак чата {action_word} <b>{amount} б.</b> (теперь в казне: <b>{new_t} б.</b>).",
+            parse_mode="HTML",
+        )
+        return
+
+    target_id: Optional[int] = None
+    target_name = ""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        target_id = u.id
+        target_name = _display_name(u.username, u.full_name)
+        await db.upsert_user(chat_id, u.id, u.username or "", u.full_name)
+    else:
+        mentions = [a for a in args if a.startswith("@")]
+        if mentions:
+            found = await db.get_user_by_username(chat_id, mentions[0])
+            if not found:
+                await message.reply(f"🤷‍♂️ Не нашёл {html.escape(mentions[0])} в базе чата.", parse_mode="HTML")
+                return
+            target_id, target_name = found
+
+    if target_id is None:
+        await message.reply("Укажи цель реплаем или `@username` (или `общак`).", parse_mode="HTML")
+        return
+
+    new_bal = await db.adjust_points(chat_id, target_id, delta)
+    if sign > 0:
+        await message.reply(
+            f"💸 Выдано <b>+{amount} б.</b> для {html.escape(target_name)} (баланс: <b>{new_bal} б.</b>).",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f"💸 Списано <b>-{amount} б.</b> у {html.escape(target_name)} (баланс: <b>{new_bal} б.</b>).",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("выдать", "начислить", "give"))
+async def cmd_give_points(message: Message, bot: Bot, db: Database) -> None:
+    await _adjust_target_points(message, bot, db, sign=1)
+
+
+@router.message(Command("списать", "забрать", "take"))
+async def cmd_take_points(message: Message, bot: Bot, db: Database) -> None:
+    await _adjust_target_points(message, bot, db, sign=-1)
+
+
+@router.message(Command("наказанные", "punished"))
+async def cmd_punished(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    rows = await db.get_punished_users(message.chat.id)
+    if not rows:
+        await message.reply("🕊 В чате сейчас все чистые — ни прослушек, ни позорных тегов, ни игнора.")
+        return
+
+    lines = ["⛓ <b>СЕЙЧАС ПОД САНКЦИЯМИ:</b>\n"]
+    for r in rows:
+        bits: list[str] = []
+        if r["curse"]:
+            bits.append("прослушка" if r["curse"] == "wiretap" else "клоун")
+        if r["title"]:
+            bits.append(f"тег «{html.escape(str(r['title']))}»")
+        if r["ignored"]:
+            bits.append("тотальный игнор")
+        lines.append(f"• {html.escape(str(r['name']))}: {', '.join(bits)}")
+    await message.reply("\n".join(lines), parse_mode="HTML")
+
+
+@router.message(Command("амнистия", "amnesty"))
+async def cmd_amnesty(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    cleared_cnt, to_restore = await db.amnesty_chat(chat_id)
+    restored_tags = 0
+    if message.chat.type in ("group", "supergroup"):
+        for uid, prev_tag in to_restore:
+            if await restore_chat_tag(bot, chat_id, uid, prev_tag):
+                restored_tags += 1
+
+    if cleared_cnt == 0:
+        await message.reply("🕊 В чате и так некого амнистировать — все чисты.")
+        return
+    await message.reply(
+        f"🕊 <b>ВСЕОБЩАЯ АМНИСТИЯ!</b>\n"
+        f"Сняты все прослушки, клоуны и позорные теги с <b>{cleared_cnt}</b> чел. (восстановлено тегов в чате: {restored_tags}).",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("логи", "logs"))
+async def cmd_logs(message: Message, bot: Bot) -> None:
+    if not message.from_user or not is_root_user(message.from_user):
+        await message.reply("🔒 Команда <code>/логи</code> доступна только рут-админу бота.", parse_mode="HTML")
+        return
+
+    args = (message.text or "").split()[1:]
+    n = 25
+    if args and args[0].isdigit():
+        n = max(5, min(60, int(args[0])))
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "journalctl",
+            "-u",
+            "tribunal-bot",
+            "-n",
+            str(n),
+            "--no-pager",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        raw = (stdout or stderr).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raw = "(лог пуст)"
+    except Exception as exc:
+        raw = f"Не удалось прочитать journalctl: {exc}"
+
+    if len(raw) > 3500:
+        raw = "...\n" + raw[-3500:]
+    payload = f"📜 <b>Логи сервиса (последние {n} строк):</b>\n<pre>{html.escape(raw)}</pre>"
+
+    if message.chat.type == "private":
+        await message.reply(payload, parse_mode="HTML")
+        return
+
+    try:
+        await bot.send_message(
+            chat_id=message.from_user.id,
+            text=payload,
+            parse_mode="HTML",
+        )
+        await message.reply("📩 Логи отправил тебе в личку!")
+    except Exception:
+        await message.reply(
+            "📩 Не могу написать в ЛС — открой диалог со мной и нажми /start, потом повтори <code>/логи</code>.",
+            parse_mode="HTML",
+        )
+
+
+async def _confiscate_leaver_points(
+    bot: Bot, db: Database, chat_id: int, user: object
+) -> None:
+    if getattr(user, "is_bot", False):
+        return
+    uid = getattr(user, "id", None)
+    if not isinstance(uid, int):
+        return
+    prof = await db.get_user_profile(chat_id, uid)
+    if not prof or prof.points <= 0:
+        return
+
+    amount = prof.points
+    await db.adjust_points(chat_id, uid, -amount)
+    treasury = await db.adjust_treasury(chat_id, amount)
+    name = _display_name(getattr(user, "username", None), getattr(user, "full_name", None))
+    await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"🚪 <b>{html.escape(name)} свалил из чата!</b>\n"
+            f"💸 Все его баллы (<b>{amount} б.</b>) конфискованы в /общак (казна: <b>{treasury} б.</b>)."
+        ),
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.left_chat_member)
+async def on_left_chat_member(message: Message, bot: Bot, db: Database) -> None:
+    if message.left_chat_member:
+        await _confiscate_leaver_points(bot, db, message.chat.id, message.left_chat_member)
+
+
+@router.chat_member()
+async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot, db: Database) -> None:
+    if is_ignored_chat(event.chat):
+        return
+    old_st = event.old_chat_member.status
+    new_st = event.new_chat_member.status
+    if old_st == "administrator" and new_st != "administrator":
+        perms = _extract_admin_perms(event.old_chat_member)
+        title = getattr(event.old_chat_member, "custom_title", None) or None
+        await db.save_admin_perms(event.chat.id, event.new_chat_member.user.id, perms, title)
+    if old_st in ("member", "administrator", "restricted") and new_st in ("left", "kicked"):
+        await _confiscate_leaver_points(bot, db, event.chat.id, event.new_chat_member.user)
+
+
+async def _send_intel_to_dm(
+    bot: Bot, db: Database, brain: TribunalBrain, chat_id: int, chat_title: str, admin_id: int
+) -> tuple[bool, str]:
+    context = await db.get_recent_context(chat_id, limit=150)
+    if len(context) < 3:
+        return False, "В чате пока мало сообщений для разведки."
+
+    report = await brain.generate_intel_report(chat_title, context)
+    treasury = await db.get_treasury(chat_id)
+    punished = await db.get_punished_users(chat_id)
+    ignored = await db.get_ignored_users(chat_id)
+
+    payload = (
+        f"🕵️ <b>РАЗВЕДКА // {html.escape(chat_title)}</b>\n"
+        f"📊 Проанализировано: <b>{len(context)}</b> сообщ.\n"
+        f"🏦 Общак: <b>{treasury} б.</b> | ⛓ Под карами: {len(punished)} | 🔇 В игноре: {len(ignored)}\n\n"
+        f"{html.escape(report)}"
+    )
+    try:
+        await bot.send_message(chat_id=admin_id, text=payload, parse_mode="HTML")
+        return True, "🕵️ Отчёт разведки отправлен тебе в личку!"
+    except Exception:
+        return False, "Не могу написать в ЛС — открой диалог со мной и нажми /start."
+
+
+@router.message(Command("разведка", "intel", "аналитика"))
+async def cmd_intel(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.from_user:
+        return
+    chat_title = getattr(message.chat, "title", None) or "Чат"
+    ok, note = await _send_intel_to_dm(
+        bot, db, brain, message.chat.id, chat_title, message.from_user.id
+    )
+    await message.reply(note)
+
+
+async def _admin_chat_kb(db: Database, chat_id: int) -> InlineKeyboardMarkup:
+    chatter_on = await db.is_auto_reply_enabled(chat_id)
+    chatter_lbl = "🗣 Болталка: ВКЛ" if chatter_on else "🔇 Болталка: ВЫКЛ"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=chatter_lbl, callback_data=f"adm:c:{chat_id}:chatter"),
+                InlineKeyboardButton(text="🕵️ Разведка в ЛС", callback_data=f"adm:c:{chat_id}:intel"),
+            ],
+            [
+                InlineKeyboardButton(text="🕊 Амнистия", callback_data=f"adm:c:{chat_id}:amnesty"),
+                InlineKeyboardButton(text="⛓ Наказанные", callback_data=f"adm:c:{chat_id}:punished"),
+                InlineKeyboardButton(text="🔇 Игнор-лист", callback_data=f"adm:c:{chat_id}:ignored"),
+            ],
+            [
+                InlineKeyboardButton(text="🩺 Статус", callback_data=f"adm:c:{chat_id}:status"),
+                InlineKeyboardButton(text="🏦 Общак", callback_data=f"adm:c:{chat_id}:treasury"),
+                InlineKeyboardButton(text="🏆 Итоги позора", callback_data=f"adm:c:{chat_id}:shame"),
+            ],
+            [
+                InlineKeyboardButton(text="📋 Состав админов", callback_data=f"adm:c:{chat_id}:staff"),
+            ],
+        ]
+    )
+
+
+async def _admin_user_kb(
+    db: Database, chat_id: int, target_id: int, is_root: bool
+) -> InlineKeyboardMarkup:
+    ignored = await db.is_user_ignored(chat_id, target_id)
+    ign_lbl = "🔊 Снять игнор" if ignored else "🔇 В игнор"
+    slow_sec = await db.get_user_slowmode(chat_id, target_id)
+    slow_lbl = f"🐇 Снять лимит ({slow_sec}с)" if slow_sec > 0 else "🐢 Слоумод 30с"
+    rows = [
+        [
+            InlineKeyboardButton(text="🤡 Прослушка 5м", callback_data=f"adm:u:{chat_id}:{target_id}:wiretap"),
+            InlineKeyboardButton(text="🦜 Клоун 5м", callback_data=f"adm:u:{chat_id}:{target_id}:parrot"),
+        ],
+        [
+            InlineKeyboardButton(text=ign_lbl, callback_data=f"adm:u:{chat_id}:{target_id}:ignore"),
+            InlineKeyboardButton(text="🎡 Колесо казни", callback_data=f"adm:u:{chat_id}:{target_id}:exec"),
+            InlineKeyboardButton(text="🕊 Помиловать", callback_data=f"adm:u:{chat_id}:{target_id}:pardon"),
+        ],
+        [
+            InlineKeyboardButton(text=slow_lbl, callback_data=f"adm:u:{chat_id}:{target_id}:slow"),
+            InlineKeyboardButton(text="👑 Настроить админку", callback_data=f"adm:u:{chat_id}:{target_id}:makeadmin"),
+        ],
+    ]
+    if is_root:
+        rows.append(
+            [
+                InlineKeyboardButton(text="💸 +50 б.", callback_data=f"adm:u:{chat_id}:{target_id}:give"),
+                InlineKeyboardButton(text="💸 -50 б.", callback_data=f"adm:u:{chat_id}:{target_id}:take"),
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+_ADMIN_PERM_FIELDS = (
+    "can_manage_chat",
+    "can_delete_messages",
+    "can_manage_video_chats",
+    "can_restrict_members",
+    "can_promote_members",
+    "can_change_info",
+    "can_invite_users",
+    "can_post_stories",
+    "can_edit_stories",
+    "can_delete_stories",
+    "can_pin_messages",
+    "can_manage_topics",
+    "can_manage_tags",
+)
+
+
+async def _can_promote_admins(bot: Bot, chat_id: int, user: User) -> bool:
+    if is_root_user(user):
+        return True
+    try:
+        m = await bot.get_chat_member(chat_id, user.id)
+        return m.status == "creator" or bool(getattr(m, "can_promote_members", False))
+    except Exception:
+        return False
+
+
+def _extract_admin_perms(member: object) -> dict[str, bool]:
+    perms: dict[str, bool] = {}
+    for field in _ADMIN_PERM_FIELDS:
+        val = getattr(member, field, None)
+        if val is not None:
+            perms[field] = bool(val)
+    perms["is_anonymous"] = bool(getattr(member, "is_anonymous", False))
+    return perms
+
+
+async def _promote_full_admin(
+    bot: Bot, db: Database, chat_id: int, target_id: int, force_all: bool = False
+) -> tuple[bool, str]:
+    try:
+        me = await bot.me()
+        bot_member = await bot.get_chat_member(chat_id, me.id)
+    except Exception as exc:
+        return False, f"❌ Не удалось проверить права бота: {html.escape(str(exc))}"
+
+    if bot_member.status != "administrator" or not getattr(bot_member, "can_promote_members", False):
+        return False, "❌ У бота нет права «Добавление админов» (can_promote_members)."
+
+    try:
+        target_member = await bot.get_chat_member(chat_id, target_id)
+    except Exception as exc:
+        return False, f"❌ Не удалось найти участника в чате: {html.escape(str(exc))}"
+
+    if target_member.status == "creator":
+        return False, "👑 Владельцу чата админку настраивать не нужно."
+
+    if target_member.status == "administrator":
+        if getattr(target_member, "can_be_edited", False):
+            return True, "👑 Этот админ уже настроен через бота — теги можно менять."
+        perms = _extract_admin_perms(target_member)
+        title = getattr(target_member, "custom_title", None) or None
+        await db.save_admin_perms(chat_id, target_id, perms, title)
+        cnt = sum(1 for k, v in perms.items() if k != "is_anonymous" and v)
+        return (
+            False,
+            f"💾 Сохранил прежние права админа ({cnt} прав). Сними с него админку вручную и нажми снова — бот вернёт ровно те же права, но уже с поддержкой тегов.",
+        )
+
+    saved = await db.get_saved_admin_perms(chat_id, target_id)
+    if saved is not None:
+        saved_perms, saved_title = saved
+        kwargs = {
+            field: bool(saved_perms.get(field, False))
+            for field in _ADMIN_PERM_FIELDS
+            if getattr(bot_member, field, False) is True and saved_perms.get(field, False)
+        }
+        is_anon = bool(saved_perms.get("is_anonymous", False))
+        mode_label = f"ровно прежние права ({len(kwargs)} шт.)"
+    elif force_all:
+        saved_title = None
+        kwargs = {
+            field: True
+            for field in _ADMIN_PERM_FIELDS
+            if getattr(bot_member, field, False) is True
+        }
+        is_anon = False
+        mode_label = f"все права бота ({len(kwargs)} шт.)"
+    else:
+        return (
+            False,
+            "⚠️ Прежние права не найдены (бот ещё не видел этого юзера админом). Если нужно выдать все права бота — напиши <code>/выдать_админку @user фулл</code>.",
+        )
+
+    if not kwargs:
+        kwargs = {"can_manage_chat": True}
+
+    try:
+        await bot.promote_chat_member(
+            chat_id=chat_id,
+            user_id=target_id,
+            is_anonymous=is_anon,
+            **kwargs,
+        )
+        if saved_title:
+            try:
+                await bot.set_chat_administrator_custom_title(
+                    chat_id=chat_id,
+                    user_id=target_id,
+                    custom_title=saved_title[:16],
+                )
+            except Exception:
+                pass
+        return True, f"👑 Админка настроена! Выдано: {mode_label}. Теперь бот сможет менять и теги этого админа."
+    except Exception as exc:
+        return False, f"❌ Не удалось выдать админку: {html.escape(str(exc))}"
+
+
+@router.message(Command("выдать_админку", "настроить_админа", "makeadmin", "setadmin"))
+async def cmd_make_admin(message: Message, bot: Bot, db: Database) -> None:
+    if not message.from_user:
+        return
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("👑 Эта команда работает только в групповых чатах.")
+        return
+    chat_id = message.chat.id
+    if not await _can_promote_admins(bot, chat_id, message.from_user):
+        await message.reply("👑 Выдавать админку может только владелец чата или админ с правом добавления админов.")
+        return
+
+    raw = (message.text or "").split(maxsplit=1)
+    arg = raw[1].strip() if len(raw) > 1 else ""
+    force_all = any(w in arg.lower().split() for w in ("фулл", "full", "все", "all"))
+
+    target_id: int | None = None
+    target_name = ""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        tu = message.reply_to_message.from_user
+        await db.upsert_user(chat_id, tu.id, tu.username or "", tu.full_name)
+        target_id = tu.id
+        target_name = _display_name(tu.username, tu.full_name)
+    else:
+        mentions = _extract_mentions(arg)
+        if mentions:
+            found = await db.get_user_by_username(chat_id, mentions[0])
+            if found:
+                target_id, target_name = found
+
+    if not target_id:
+        await message.reply(
+            "👑 Ответь <code>/настроить_админа</code> на сообщение юзера или укажи <code>/настроить_админа @username</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    _, res_text = await _promote_full_admin(bot, db, chat_id, target_id, force_all=force_all)
+    await message.reply(f"<b>{html.escape(target_name)}</b>: {res_text}", parse_mode="HTML")
+
+
+_USER_SLOWMODE_LAST: dict[tuple[int, int], float] = {}
+
+
+def _fmt_ago(ts: float | None) -> str:
+    if not ts:
+        return "не писал"
+    diff = max(0, int(time.time() - ts))
+    if diff < 60:
+        return "только что"
+    if diff < 3600:
+        return f"{diff // 60} мин назад"
+    if diff < 86400:
+        return f"{diff // 3600} ч назад"
+    return f"{diff // 86400} д назад"
+
+
+def _parse_duration_sec(raw: str) -> int | None:
+    s = raw.strip().lower()
+    if s in ("0", "выкл", "off", "нет", "стоп", "снять"):
+        return 0
+    m = re.match(r"^(\d+)\s*(с|s|сек|м|m|мин|ч|h|час)?$", s)
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2) or "с"
+    if unit.startswith(("м", "m")):
+        val *= 60
+    elif unit.startswith(("ч", "h")):
+        val *= 3600
+    if val <= 0:
+        return 0
+    return max(5, min(val, 3600))
+
+
+async def _build_staff_audit(bot: Bot, db: Database, chat_id: int) -> str:
+    try:
+        admins = await bot.get_chat_administrators(chat_id)
+    except Exception as exc:
+        return f"❌ Не удалось получить список админов: {html.escape(str(exc))}"
+
+    last_times = await db.get_last_message_times(chat_id, [a.user.id for a in admins])
+    perm_labels = [
+        ("can_delete_messages", "удаление"),
+        ("can_restrict_members", "муты"),
+        ("can_pin_messages", "закрепы"),
+        ("can_manage_tags", "теги"),
+        ("can_promote_members", "админка"),
+        ("can_invite_users", "инвайты"),
+    ]
+    lines = ["📋 <b>СОСТАВ АДМИНОВ ЧАТА</b>\n"]
+    bots_count = 0
+    for a in admins:
+        u = a.user
+        if u.is_bot:
+            bots_count += 1
+            continue
+        name = _display_name(u.username, u.full_name)
+        ago = _fmt_ago(last_times.get(u.id))
+        if a.status == "creator":
+            lines.append(f"👑 <b>{html.escape(name)}</b> — Владелец • актив: <i>{ago}</i>")
+            continue
+        can_edit = bool(getattr(a, "can_be_edited", False))
+        tag_state = "✅ теги работают" if can_edit else "⚠️ назначен не ботом"
+        title = getattr(a, "custom_title", None)
+        title_str = f" [{html.escape(title)}]" if title else ""
+        has_perms = [lbl for field, lbl in perm_labels if getattr(a, field, False)]
+        perms_str = ", ".join(has_perms) if has_perms else "базовые"
+        lines.append(
+            f"🛡 <b>{html.escape(name)}</b>{title_str} — {tag_state}\n"
+            f"    <i>права: {perms_str} • актив: {ago}</i>"
+        )
+    if bots_count:
+        lines.append(f"\n🤖 Ботов-админов: <b>{bots_count}</b>")
+    return "\n".join(lines)
+
+
+@router.message(Command("состав", "admins", "staff"))
+async def cmd_staff_audit(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("📋 Эта команда работает в групповых чатах.")
+        return
+    text = await _build_staff_audit(bot, db, message.chat.id)
+    if message.from_user and "лс" in (message.text or "").lower().split():
+        try:
+            await bot.send_message(message.from_user.id, text, parse_mode="HTML")
+            await message.reply("📋 Список админов отправлен тебе в ЛС!")
+            return
+        except Exception:
+            pass
+    await message.reply(text, parse_mode="HTML")
+
+
+@router.message(Command("лимит", "перс_слоумод", "slowuser"))
+async def cmd_user_slowmode(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.from_user or message.chat.type not in ("group", "supergroup"):
+        return
+    chat_id = message.chat.id
+    raw = (message.text or "").split(maxsplit=1)
+    rest = raw[1].strip() if len(raw) > 1 else ""
+
+    target_id: int | None = None
+    target_name = ""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        tu = message.reply_to_message.from_user
+        await db.upsert_user(chat_id, tu.id, tu.username or "", tu.full_name)
+        target_id = tu.id
+        target_name = _display_name(tu.username, tu.full_name)
+    else:
+        for tok in rest.split():
+            if tok.startswith("@") and len(tok) > 1:
+                found = await db.get_user_by_username(chat_id, tok[1:])
+                if found:
+                    target_id, target_name = found
+                    rest = rest.replace(tok, "", 1).strip()
+                break
+
+    if not target_id:
+        await message.reply(
+            "🐢 Ответь <code>/лимит 30с</code> на сообщение юзера или напиши <code>/лимит @user 1м</code> (<code>0</code> — снять).",
+            parse_mode="HTML",
+        )
+        return
+
+    sec = _parse_duration_sec(rest) if rest else None
+    if sec is None:
+        cur = await db.get_user_slowmode(chat_id, target_id)
+        sec = 0 if cur > 0 else 30
+
+    await db.set_user_slowmode(chat_id, target_id, sec, message.from_user.id)
+    _USER_SLOWMODE_LAST.pop((chat_id, target_id), None)
+    if sec == 0:
+        await message.reply(f"🐇 Персональный слоумод снят с <b>{html.escape(target_name)}</b>.", parse_mode="HTML")
+    else:
+        await message.reply(
+            f"🐢 Для <b>{html.escape(target_name)}</b> включён персональный слоумод: <b>1 сообщение в {sec} сек.</b>",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("расшифруй", "текст", "transcribe", "voice"))
+async def cmd_transcribe(message: Message, bot: Bot, brain: TribunalBrain) -> None:
+    target = message.reply_to_message
+    if not target:
+        await message.reply(
+            "🎙 Реплайни <code>/расшифруй</code> на голосовое сообщение, кружок или аудио.",
+            parse_mode="HTML",
+        )
+        return
+
+    file_id: Optional[str] = None
+    filename = "voice.ogg"
+    duration = 0
+    if target.voice:
+        file_id = target.voice.file_id
+        filename = "voice.ogg"
+        duration = target.voice.duration or 0
+    elif target.video_note:
+        file_id = target.video_note.file_id
+        filename = "circle.mp4"
+        duration = target.video_note.duration or 0
+    elif target.audio:
+        file_id = target.audio.file_id
+        filename = target.audio.file_name or "audio.mp3"
+        duration = target.audio.duration or 0
+
+    if not file_id:
+        await message.reply("🎙 В том сообщении нет голосового, кружка или аудио.")
+        return
+    if duration > 180:
+        await message.reply("🎙 Слишком длинно (> 3 мин.) — расшифровка ограничена 3 минутами.")
+        return
+    if not brain.groq_api_key:
+        await message.reply("🎙 Не настроен `GROQ_API_KEY` для расшифровки речи.")
+        return
+
+    wait_msg = await message.reply("🎙 Расшифровываю через Groq Whisper...")
+    try:
+        stream = io.BytesIO()
+        await bot.download(file_id, destination=stream)
+        transcript = await brain.transcribe_audio_groq(stream.getvalue(), filename=filename)
+    except Exception as exc:
+        await wait_msg.edit_text(f"❌ Ошибка расшифровки: <code>{html.escape(str(exc)[:180])}</code>", parse_mode="HTML")
+        return
+
+    if not transcript:
+        await wait_msg.edit_text("🎙 Там одна тишина или неразборчивое мычание.")
+        return
+
+    author = target.from_user
+    author_name = _display_name(author.username, author.full_name) if author else "Участник"
+    roast = await brain.roast_voice_transcript(author_name, transcript)
+    shown = transcript[:2800] + ("..." if len(transcript) > 2800 else "")
+    await wait_msg.edit_text(
+        f"🎙 <b>РАСШИФРОВКА ({html.escape(author_name)}):</b>\n"
+        f"«{html.escape(shown)}»\n\n"
+        f"💬 <b>Коммент судьи:</b> {html.escape(roast)}",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("связи", "враги", "ties", "rivals"))
+async def cmd_rivalries(message: Message, db: Database) -> None:
+    data = await db.get_chat_rivalries(message.chat.id)
+    rivalries: list[tuple[str, str, int]] = data["rivalries"]  # type: ignore[assignment]
+    hunters: list[tuple[str, int]] = data["hunters"]  # type: ignore[assignment]
+    victims: list[tuple[str, int]] = data["victims"]  # type: ignore[assignment]
+
+    if not rivalries:
+        await message.reply("⚔️ В этом чате ещё мало судов и заказов — заклятых врагов пока нет.")
+        return
+
+    lines = ["⚔️ <b>СВЯЗИ И ЗАКЛЯТЫЕ ВРАГИ ЧАТА</b>\n"]
+    lines.append("🔥 <b>Главные дуэли (суды и заказы):</b>")
+    for idx, (a, t, c) in enumerate(rivalries, 1):
+        lines.append(f"{idx}. <b>{html.escape(a)}</b> ➡️ <b>{html.escape(t)}</b> ({c} раз)")
+    if hunters:
+        lines.append("\n🏹 <b>Главные охотники:</b> " + ", ".join(f"{html.escape(a)} ({c})" for a, c in hunters))
+    if victims:
+        lines.append("🎯 <b>Чаще всех под прицелом:</b> " + ", ".join(f"{html.escape(t)} ({c})" for t, c in victims))
+    await message.reply("\n".join(lines), parse_mode="HTML")
+
+
+@router.message(Command("итоги_позора", "позор", "shame", "итоги_чата"))
+async def cmd_shame_summary(message: Message, bot: Bot, db: Database) -> None:
+    chat_id = message.chat.id
+    chat_title = message.chat.title or "Чат"
+    summary = await db.get_shame_summary(chat_id)
+    poster = generate_shame_poster(chat_title, summary)
+    await message.reply_photo(
+        photo=BufferedInputFile(poster, filename="shame_summary.png"),
+        caption="🏆 <b>ИТОГИ ПОЗОРА ЧАТА</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("админка", "admin", "пульт"))
+async def cmd_admin_panel(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.from_user:
+        return
+    chat_id = message.chat.id
+    chat_title = getattr(message.chat, "title", None) or "Личка"
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        await db.upsert_user(chat_id, u.id, u.username or "", u.full_name)
+        name = _display_name(u.username, u.full_name)
+        prof = await db.get_user_profile(chat_id, u.id)
+        pts = prof.points if prof else 0
+        kb = await _admin_user_kb(db, chat_id, u.id, is_root_user(message.from_user))
+        text = (
+            f"🎛 <b>ПУЛЬТ НА {html.escape(name)}</b>\n"
+            f"💬 Чат: <b>{html.escape(chat_title)}</b> | 💰 Баланс: <b>{pts} б.</b>"
+        )
+    else:
+        treasury = await db.get_treasury(chat_id)
+        punished = await db.get_punished_users(chat_id)
+        kb = await _admin_chat_kb(db, chat_id)
+        text = (
+            f"🎛 <b>АДМИН-ПАНЕЛЬ // {html.escape(chat_title)}</b>\n"
+            f"🏦 Общак: <b>{treasury} б.</b> | ⛓ Под карами: <b>{len(punished)}</b>\n"
+            f"<i>Совет: сделай реплай <code>/админка</code> на юзера в чате, чтобы открыть пульт именно на него.</i>"
+        )
+
+    if message.chat.type in ("group", "supergroup"):
+        try:
+            await bot.send_message(
+                chat_id=message.from_user.id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            await message.reply("🎛 Админ-панель отправил тебе в личку!")
+        except Exception:
+            await message.reply(
+                "📩 Не могу написать в ЛС — открой диалог со мной и нажми /start, потом повтори <code>/админка</code>.",
+                parse_mode="HTML",
+            )
+        return
+
+    await message.reply(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:"))
+async def cb_admin_panel(
+    callback: CallbackQuery, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not callback.data or not callback.from_user or not callback.message:
+        return
+    parts = callback.data.split(":")
+    u = callback.from_user
+
+    if parts[1] == "c" and len(parts) == 4:
+        chat_id = int(parts[2])
+        action = parts[3]
+    elif parts[1] == "u" and len(parts) == 5:
+        chat_id = int(parts[2])
+        action = "u"
+        target_id = int(parts[3])
+        op = parts[4]
+    elif parts[1] == "u" and len(parts) == 4:
+        chat_id = callback.message.chat.id
+        action = "u"
+        target_id = int(parts[2])
+        op = parts[3]
+    else:
+        chat_id = callback.message.chat.id
+        action = parts[1]
+
+    if chat_id < 0 and not is_root_user(u):
+        try:
+            m = await bot.get_chat_member(chat_id, u.id)
+            if m.status not in ("administrator", "creator"):
+                await callback.answer("Только для админов и рута!", show_alert=True)
+                return
+        except Exception:
+            await callback.answer("Нет доступа.", show_alert=True)
+            return
+
+    if action == "chatter":
+        new_st = not await db.is_auto_reply_enabled(chat_id)
+        await db.set_auto_reply(chat_id, new_st)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=await _admin_chat_kb(db, chat_id))
+        except Exception:
+            pass
+        await callback.answer("🗣 Болталка ВКЛ" if new_st else "🔇 Болталка ВЫКЛ")
+        return
+
+    if action == "shame":
+        await callback.answer("🏆 Рисую итоги позора...")
+        chat_title = "Чат"
+        if chat_id < 0:
+            try:
+                chat_obj = await bot.get_chat(chat_id)
+                chat_title = chat_obj.title or "Чат"
+            except Exception:
+                pass
+        else:
+            chat_title = callback.message.chat.title or "Чат"
+        summary = await db.get_shame_summary(chat_id)
+        poster = generate_shame_poster(chat_title, summary)
+        await callback.message.reply_photo(
+            photo=BufferedInputFile(poster, filename="shame_summary.png"),
+            caption=f"🏆 <b>ИТОГИ ПОЗОРА // {html.escape(chat_title)}</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if action == "staff":
+        await callback.answer("📋 Собираю состав...")
+        audit_text = await _build_staff_audit(bot, db, chat_id)
+        await callback.message.reply(audit_text, parse_mode="HTML")
+        return
+
+    if action == "amnesty":
+        cleared, to_restore = await db.amnesty_chat(chat_id)
+        if chat_id < 0:
+            for uid, prev_tag in to_restore:
+                await restore_chat_tag(bot, chat_id, uid, prev_tag)
+        await callback.answer(f"🕊 Амнистировано: {cleared} чел.", show_alert=True)
+        return
+
+    if action == "punished":
+        rows = await db.get_punished_users(chat_id)
+        if not rows:
+            await callback.answer("🕊 В чате все чисты!", show_alert=True)
+        else:
+            txt = "\n".join(f"• {r['name']}" for r in rows[:12])
+            await callback.answer(f"⛓ Под санкциями ({len(rows)}):\n{txt}", show_alert=True)
+        return
+
+    if action == "ignored":
+        ign = await db.get_ignored_users(chat_id)
+        if not ign:
+            await callback.answer("🔊 Игнор-лист пуст.", show_alert=True)
+        else:
+            await callback.answer("🔇 В игноре:\n" + "\n".join(f"• {n}" for n in ign[:12]), show_alert=True)
+        return
+
+    if action == "treasury":
+        t = await db.get_treasury(chat_id)
+        await callback.answer(f"🏦 В общаке чата сейчас {t} б.", show_alert=True)
+        return
+
+    if action == "status":
+        rep = brain.get_status_report()
+        up = int(rep["uptime_sec"])
+        await callback.answer(
+            f"🟢 Бот жив | Аптайм: {up // 60} мин. | Основная: {brain.model}",
+            show_alert=True,
+        )
+        return
+
+    if action == "intel":
+        await callback.answer("🕵️ Собираю отчёт разведки в ЛС...")
+        chat_title = "Чат"
+        if chat_id < 0:
+            try:
+                chat_title = (await bot.get_chat(chat_id)).title or "Чат"
+            except Exception:
+                pass
+        else:
+            chat_title = getattr(callback.message.chat, "title", None) or "Чат"
+        ok, note = await _send_intel_to_dm(bot, db, brain, chat_id, chat_title, u.id)
+        if not ok:
+            await callback.message.answer(note)
+        return
+
+    if action == "u":
+        if op in ("give", "take") and not is_root_user(u):
+            await callback.answer("🔒 Менять баланс может только рут!", show_alert=True)
+            return
+        if op == "wiretap":
+            await db.set_curse(chat_id, target_id, "wiretap", 5)
+            await callback.answer("🤡 Прослушка на 5 мин. включена!")
+        elif op == "slow":
+            cur_slow = await db.get_user_slowmode(chat_id, target_id)
+            new_slow = 0 if cur_slow > 0 else 30
+            await db.set_user_slowmode(chat_id, target_id, new_slow, u.id)
+            _USER_SLOWMODE_LAST.pop((chat_id, target_id), None)
+            await callback.answer(
+                "🐇 Лимит снят!" if new_slow == 0 else "🐢 Персональный слоумод: 30 сек.!"
+            )
+        elif op == "parrot":
+            await db.set_curse(chat_id, target_id, "parrot", 5)
+            await callback.answer("🦜 Режим клоуна на 5 мин. включён!")
+        elif op == "ignore":
+            if target_id == (await bot.get_me()).id or is_root_user(type("U", (), {"id": target_id})()):
+                await callback.answer("Нельзя!", show_alert=True)
+                return
+            new_ign = not await db.is_user_ignored(chat_id, target_id)
+            await db.set_user_ignored(chat_id, target_id, new_ign)
+            await callback.answer("🔇 Заигнорен!" if new_ign else "🔊 Игнор снят!")
+        elif op == "pardon":
+            await db.clear_curse(chat_id, target_id)
+            has_t, prev_t = await db.clear_title_and_get_prev(chat_id, target_id)
+            if chat_id < 0 and (has_t or prev_t is not None):
+                await restore_chat_tag(bot, chat_id, target_id, prev_t)
+            await callback.answer("🕊 Помилован!")
+        elif op == "give":
+            bal = await db.adjust_points(chat_id, target_id, 50)
+            await callback.answer(f"💸 +50 б. (баланс: {bal} б.)")
+        elif op == "take":
+            bal = await db.adjust_points(chat_id, target_id, -50)
+            await callback.answer(f"💸 -50 б. (баланс: {bal} б.)")
+        elif op == "makeadmin":
+            if chat_id >= 0:
+                await callback.answer("Только для групповых чатов.", show_alert=True)
+                return
+            if not await _can_promote_admins(bot, chat_id, u):
+                await callback.answer("Нужны права владельца или «Добавление админов»!", show_alert=True)
+                return
+            ok, msg_text = await _promote_full_admin(bot, db, chat_id, target_id)
+            await callback.answer(msg_text[:195], show_alert=True)
+            if ok:
+                await callback.message.reply(msg_text, parse_mode="HTML")
+            return
+        elif op == "exec":
+            await callback.answer("🎡 Кручу колесо казни!")
+            prof_t = await db.get_user_profile(chat_id, target_id)
+            t_name = (
+                f"@{prof_t.username}"
+                if prof_t and prof_t.username
+                else (prof_t.full_name if prof_t else str(target_id))
+            )
+            exec_ctype = "supergroup" if chat_id < 0 else callback.message.chat.type
+            await _run_execution_wheel(
+                bot, db, chat_id, exec_ctype, target_id, t_name, callback.message
+            )
+            return
+
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=await _admin_user_kb(db, chat_id, target_id, is_root_user(u))
+            )
+        except Exception:
+            pass
+
+
+async def _run_execution_wheel(
+    bot: Bot,
+    db: Database,
+    chat_id: int,
+    chat_type: str,
+    target_id: int,
+    target_name: str,
+    anchor: Message,
+) -> None:
+    spin_text = f"🎡 <b>КОЛЕСО КАЗНИ ДЛЯ {html.escape(target_name)}...</b>\n<i>Барабан крутится...</i>"
+    msg = (
+        await anchor.reply(spin_text, parse_mode="HTML")
+        if anchor.chat.id == chat_id
+        else await bot.send_message(chat_id, spin_text, parse_mode="HTML")
+    )
+    await asyncio.sleep(1.5)
+
+    sector = random.choice(["wiretap", "parrot", "tag", "fine", "jackpot"])
+    outcome = ""
+
+    if sector == "wiretap":
+        await db.set_curse(chat_id, target_id, "wiretap", 5)
+        outcome = "🤡 <b>СЕКТОР ПРОСЛУШКА!</b> Перевод с пиздабольского на <b>5 минут</b>!"
+    elif sector == "parrot":
+        await db.set_curse(chat_id, target_id, "parrot", 5)
+        outcome = "🦜 <b>СЕКТОР КЛОУН!</b> Режим попугая на <b>5 минут</b>!"
+    elif sector == "tag":
+        shame = random.choice(FALLBACK_TITLES)
+        note = ""
+        if chat_type in ("group", "supergroup"):
+            note = await _apply_chat_title(bot, db, chat_id, target_id, shame, 30)
+        outcome = f"🏷 <b>СЕКТОР ПОЗОРНЫЙ ТЕГ!</b> Выдано звание <b>«{html.escape(shame)}»</b> на 30 мин.!{note}"
+    elif sector == "fine":
+        prof = await db.get_user_profile(chat_id, target_id)
+        taken = min(prof.points, 40) if prof and prof.points > 0 else 0
+        if taken > 0:
+            await db.adjust_points(chat_id, target_id, -taken)
+            t_bal = await db.adjust_treasury(chat_id, taken)
+            outcome = f"💸 <b>СЕКТОР КОНФИСКАЦИЯ!</b> Забрано <b>{taken} б.</b> в /общак (казна: {t_bal} б.)!"
+        else:
+            await db.set_curse(chat_id, target_id, "parrot", 3)
+            outcome = "💸 <b>СЕКТОР КОНФИСКАЦИЯ!</b> На балансе 0 б. — отправлен в клоуны на 3 мин.!"
+    else:
+        bal = await db.adjust_points(chat_id, target_id, 50)
+        outcome = f"🍀 <b>СЕКТОР ДЖЕКПОТ!</b> Колесо сжалилось и насыпало <b>+50 б.</b> (баланс: {bal} б.)!"
+
+    try:
+        await msg.edit_text(
+            f"🎡 <b>КОЛЕСО КАЗНИ // {html.escape(target_name)}</b>\n\n{outcome}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        await bot.send_message(
+            chat_id,
+            f"🎡 <b>КОЛЕСО КАЗНИ // {html.escape(target_name)}</b>\n\n{outcome}",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("казнь", "колесо", "execute"))
+async def cmd_execute(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.from_user:
+        return
+    chat_id = message.chat.id
+    args = (message.text or "").split()[1:]
+    mentions = [a for a in args if a.startswith("@")]
+
+    target_id: Optional[int] = None
+    target_name = ""
+    target_obj: object = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        u = message.reply_to_message.from_user
+        target_id = u.id
+        target_name = _display_name(u.username, u.full_name)
+        target_obj = u
+        await db.upsert_user(chat_id, u.id, u.username or "", u.full_name)
+    elif mentions:
+        found = await db.get_user_by_username(chat_id, mentions[0])
+        if not found:
+            await message.reply(f"🤷‍♂️ Не нашёл {html.escape(mentions[0])} в базе чата.", parse_mode="HTML")
+            return
+        target_id, target_name = found
+        target_obj = type("U", (), {"id": target_id, "username": target_name.lstrip("@")})()
+
+    if target_id is None:
+        await message.reply(
+            "🎡 Реплайни <code>/казнь</code> на сообщение кента или укажи <code>/казнь @username</code>!",
+            parse_mode="HTML",
+        )
+        return
+
+    me = await bot.get_me()
+    if target_id == me.id:
+        await message.reply("🎡 Судью казнить нельзя!")
+        return
+    if is_root_user(target_obj) and not is_root_user(message.from_user):
+        await message.reply("👑 На рут-админа колесо казни не крутится!")
+        return
+
+    await _run_execution_wheel(
+        bot, db, chat_id, message.chat.type, target_id, target_name, message
+    )
+
+
+_OBLAVA_SEQ = 0
+_ACTIVE_OBLAVAS: dict[int, dict[str, object]] = {}
+
+
+async def _finish_oblava(bot: Bot, db: Database, oid: int) -> None:
+    await asyncio.sleep(25)
+    ob = _ACTIVE_OBLAVAS.pop(oid, None)
+    if not ob:
+        return
+    chat_id = int(ob["chat_id"])  # type: ignore[arg-type]
+    msg_id = int(ob["message_id"])  # type: ignore[arg-type]
+    targets: dict[int, str] = ob["targets"]  # type: ignore[assignment]
+    safe: set[int] = ob["safe"]  # type: ignore[assignment]
+
+    caught: list[str] = []
+    total_fined = 0
+    for uid, uname in targets.items():
+        if uid in safe:
+            continue
+        prof = await db.get_user_profile(chat_id, uid)
+        fine = min(prof.points, 15) if prof and prof.points > 0 else 0
+        if fine > 0:
+            await db.adjust_points(chat_id, uid, -fine)
+            total_fined += fine
+        caught.append(f"{html.escape(uname)} (-{fine} б.)")
+
+    if total_fined > 0:
+        await db.adjust_treasury(chat_id, total_fined)
+    treasury = await db.get_treasury(chat_id)
+
+    if not caught:
+        text = (
+            f"🚨 <b>ОБЛАВА #{oid:03d} ЗАВЕРШЕНА!</b>\n\n"
+            f"👏 Все {len(targets)} участников успели отметиться — никто не оштрафован!"
+        )
+    else:
+        caught_str = ", ".join(caught[:20])
+        more = f" и ещё {len(caught) - 20}" if len(caught) > 20 else ""
+        text = (
+            f"🚨 <b>ОБЛАВА #{oid:03d} ЗАВЕРШЕНА!</b>\n"
+            f"✅ Отметились: <b>{len(safe)}</b> | 🐀 Попались молчуны: <b>{len(caught)}</b>\n\n"
+            f"💸 <b>Оштрафованы в общак (+{total_fined} б., казна {treasury} б.):</b>\n"
+            f"{caught_str}{more}"
+        )
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id, message_id=msg_id, text=text, parse_mode="HTML", reply_markup=None
+        )
+    except Exception:
+        await bot.send_message(chat_id, text, parse_mode="HTML")
+
+
+@router.message(Command("облава", "oblava", "raidcheck"))
+async def cmd_oblava(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.from_user:
+        return
+    chat_id = message.chat.id
+    me = await bot.get_me()
+    users = await db.get_active_chat_users(chat_id, exclude_id=me.id)
+    if len(users) < 2:
+        await message.reply("🚨 В чате за сутки пока мало людей для облавы!")
+        return
+
+    global _OBLAVA_SEQ
+    _OBLAVA_SEQ += 1
+    oid = _OBLAVA_SEQ
+    targets = {uid: uname for uid, uname in users}
+    safe: set[int] = {message.from_user.id}
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"✋ Я тут! ({len(safe)})", callback_data=f"oblava:here:{oid}")]
+        ]
+    )
+    sent = await message.reply(
+        f"🚨 <b>ОБЛАВА НА МОЛЧУНОВ #{oid:03d}!</b>\n"
+        f"Проверяем всех, кто писал за последние 24ч ({len(targets)} чел.).\n"
+        f"⏳ <b>25 секунд</b> чтобы нажать <code>✋ Я тут!</code> — кто проморгает, платит штраф <b>15 б.</b> в /общак!",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+    _ACTIVE_OBLAVAS[oid] = {
+        "chat_id": chat_id,
+        "message_id": sent.message_id,
+        "targets": targets,
+        "safe": safe,
+    }
+    asyncio.create_task(_finish_oblava(bot, db, oid))
+
+
+@router.callback_query(F.data.startswith("oblava:here:"))
+async def cb_oblava_here(callback: CallbackQuery) -> None:
+    if not callback.data or not callback.from_user or not callback.message:
+        return
+    oid = int(callback.data.split(":", 2)[2])
+    ob = _ACTIVE_OBLAVAS.get(oid)
+    if not ob:
+        await callback.answer("Облава уже закончилась!", show_alert=True)
+        return
+    safe: set[int] = ob["safe"]  # type: ignore[assignment]
+    u = callback.from_user
+    if u.id in safe:
+        await callback.answer("Ты уже отметился, сиди спокойно!")
+        return
+    safe.add(u.id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"✋ Я тут! ({len(safe)})", callback_data=f"oblava:here:{oid}")]
+        ]
+    )
+    try:
+        await callback.message.edit_reply_markup(reply_markup=kb)
+    except Exception:
+        pass
+    await callback.answer("✋ Засчитано, штраф не грозит!")
+
+
+async def _enforce_user_slowmode(message: Message, db: Database) -> bool:
+    if not message.from_user or message.from_user.is_bot:
+        return False
+    if message.chat.type not in ("group", "supergroup"):
+        return False
+    chat_id = message.chat.id
+    uid = message.from_user.id
+    interval = await db.get_user_slowmode(chat_id, uid)
+    if interval <= 0:
+        return False
+    now = time.monotonic()
+    key = (chat_id, uid)
+    last = _USER_SLOWMODE_LAST.get(key, 0.0)
+    if last > 0.0 and (now - last) < interval:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        return True
+    _USER_SLOWMODE_LAST[key] = now
+    return False
+
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def on_chat_message(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not message.from_user or message.from_user.is_bot or not message.text:
+        return
+
+    if await _enforce_user_slowmode(message, db):
+        return
+
+    from bot.handlers.chaos import tick_powder_barrel
+    await tick_powder_barrel(message, db)
+
+    chat_id = message.chat.id
+    user = message.from_user
+    text = message.text.strip()
+    if not text:
+        return
+
+    if not is_root_user(user) and await db.is_user_ignored(chat_id, user.id):
+        capture_defense(chat_id, user.id, text)
+        return
+
+    await db.save_message(chat_id, user.id, user.username or "", user.full_name, text)
+
+    now = time.monotonic()
+    pts_key = (chat_id, user.id)
+    if now - _POINTS_LAST_EARNED.get(pts_key, 0.0) >= 5.0:
+        _POINTS_LAST_EARNED[pts_key] = now
+        from bot.handlers.chaos import has_black_mark, has_points_magnet
+        earned = 3 if len(text) >= 15 else 2
+        if has_points_magnet(chat_id, user.id) > 0:
+            earned *= 2
+        if has_black_mark(chat_id, user.id) > 0:
+            tax = max(1, earned // 2)
+            earned -= tax
+            await db.adjust_treasury(chat_id, tax)
+        if earned > 0:
+            await db.adjust_points(chat_id, user.id, earned)
+
+    if capture_defense(chat_id, user.id, text):
+        return
+    if capture_debate_arg(chat_id, user.id, text):
+        return
+    if capture_interrogation_answer(chat_id, user.id, text):
+        return
+
+    author_name = _display_name(user.username, user.full_name)
+    if await db.is_auto_reply_enabled(chat_id):
+        me = await bot.get_me()
+        bot_uname = (me.username or "").lower()
+        is_reply_to_bot = bool(
+            message.reply_to_message
+            and message.reply_to_message.from_user
+            and message.reply_to_message.from_user.id == me.id
+        )
+        is_mention = bool(bot_uname and f"@{bot_uname}" in text.lower())
+        if (is_reply_to_bot or is_mention) and (
+            now - _MENTION_REPLY_LAST.get(chat_id, 0.0) >= MENTION_COOLDOWN_SEC
+        ):
+            _MENTION_REPLY_LAST[chat_id] = now
+            clean_text = text.replace(f"@{me.username}", "").strip() if me.username else text
+            replied_bot_text = ""
+            if is_reply_to_bot and message.reply_to_message:
+                replied_bot_text = (
+                    message.reply_to_message.text or message.reply_to_message.caption or ""
+                ).strip()
+            context = await db.get_recent_context(chat_id, limit=25)
+            quotes = await db.get_user_message_archive(
+                chat_id, user.id, exclude_text=text, limit=8
+            )
+            from bot.handlers.chaos import has_judge_roof
+            user_in = clean_text or text
+            if has_judge_roof(chat_id, user.id) > 0:
+                user_in = f"{user_in}\n[КРЫША СУДЬИ: этот участник сейчас под твоей защитой — поддержи его и подколи его оппонентов]"
+            reply_text = await brain.reply_in_chat(
+                author_name=author_name,
+                user_text=user_in,
+                context_messages=context,
+                author_quotes=quotes,
+                replied_bot_text=replied_bot_text,
+            )
+            await message.reply(html.escape(reply_text), parse_mode="HTML")
+            return
+
+    curse = await db.get_active_curse(chat_id, user.id)
+    if not curse:
+        return
+
+    if curse == "parrot":
+        await message.reply(f"🦜 {html.escape(mock_parrot_text(text))}", parse_mode="HTML")
+    elif curse == "wiretap":
+        context = await db.get_user_context(chat_id, user.id, limit=10)
+        translation = await brain.translate_bs(author_name, text, context)
+        await message.reply(
+            f"🤡 <b>Прослушка ({html.escape(author_name)}):</b> <i>{html.escape(translation)}</i>",
+            parse_mode="HTML",
+        )
+
+
+@router.message(F.chat.type.in_({"group", "supergroup"}), ~F.text)
+async def on_group_media_slowmode(message: Message, db: Database) -> None:
+    await _enforce_user_slowmode(message, db)
