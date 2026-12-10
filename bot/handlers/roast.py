@@ -58,6 +58,16 @@ MENTION_COOLDOWN_SEC = 4.0
 MENTION_COALESCE_SEC = 1.5
 MENTION_COALESCE_MAX_ITEMS = 6
 _REACTION_LAST_AT: dict[int, float] = {}
+_MEMORY_TRIGGER_LAST: dict[tuple[int, int], float] = {}
+_EVENT_TRIGGER_LAST: dict[tuple[int, int], float] = {}
+_FUTURE_EVENT_RE = re.compile(
+    r"\b(завтра|послезавтра)\s+(?:у\s+меня\s+)?(?:будет\s+)?(собес\w*|интервью|экзамен\w*|зач[её]т\w*|поездк\w*|рейс\w*|пол[её]т\w*|защит\w*|встреч\w*|свидани\w*|операци\w*|др|день\s+рождения|выступлени\w*|турнир\w*|тест\w*|переезд\w*)",
+    flags=re.IGNORECASE,
+)
+_IMPORTANT_FACT_RE = re.compile(
+    r"(?:\bя\s+(?:купил|купила|устроился|устроилась|переехал|переехала|бросил|бросила|поступил|поступила|завёл|завела|уволился|уволилась|женюсь|выхожу\s+замуж|сдал|сдала)\b|\bу\s+меня\s+(?:др|день\s+рождения|новая\s+работа|новая\s+тачка|интервью|собес|экзамен)\b)",
+    flags=re.IGNORECASE,
+)
 REACTION_COOLDOWN_SEC = 900.0
 REACTION_CHANCE = 0.08
 logger = logging.getLogger(__name__)
@@ -1949,6 +1959,80 @@ async def cmd_status(
         f"🧠 <b>Нейронки и лимиты:</b>\n{models_block}{ping_block}",
         parse_mode="HTML",
     )
+
+
+@router.message(Command("совет_ии", "ai_council", "консилиум_ии"))
+async def cmd_ai_council(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    question = parts[1].strip() if len(parts) > 1 else ""
+    if not question and message.reply_to_message:
+        question = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+    if not question:
+        await message.reply("Напиши вопрос после команды или ответь реплаем на сообщение: <code>/совет_ии вопрос</code>", parse_mode="HTML")
+        return
+    wait_msg = await message.reply("🧠 Созываю совет трёх нейронок (OpenRouter + Gemini + Groq)…")
+    ctx = await db.get_recent_context(message.chat.id, limit=10)
+    res = await brain.council_of_three_llms(question, ctx)
+    out = (
+        f"🧠 <b>СОВЕТ ТРЁХ НЕЙРОНОК</b>\n\n"
+        f"⚖️ <b>Вердикт:</b> {html.escape(res['verdict'])}\n\n"
+        f"⚔️ <b>Где разошлись:</b> {html.escape(res['clash'])}\n\n"
+        f"📋 <b>Позиции моделей:</b>\n{html.escape(res['opinions'])}"
+    )
+    try:
+        await wait_msg.edit_text(out, parse_mode="HTML")
+    except Exception:
+        await message.reply(out, parse_mode="HTML")
+
+
+@router.message(Command("сценка", "пьеса", "skit"))
+async def cmd_chat_skit(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    chat_id = message.chat.id
+    msgs = await db.get_recent_context(chat_id, limit=40)
+    if len(msgs) < 5:
+        await message.reply("Мало материала для постановки — нужно хотя бы 5 сообщений в чате.")
+        return
+    wait_msg = await message.reply("🎭 Ставлю мини-пьесу по вашему чату…")
+    mems = await db.get_all_chat_memories(chat_id, limit=4)
+    res = await brain.generate_chat_skit(message.chat.title or "Чат", mems, msgs)
+    out = (
+        f"🎭 <b>{html.escape(res['title'])}</b>\n\n"
+        f"{html.escape(res['script'])}\n\n"
+        f"🎬 <i>{html.escape(res['moral'])}</i>"
+    )
+    try:
+        await wait_msg.edit_text(out, parse_mode="HTML")
+    except Exception:
+        await message.reply(out, parse_mode="HTML")
+
+
+@router.message(Command("чтобыло", "хроника", "catchup"))
+async def cmd_chronicle(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    chat_id = message.chat.id
+    msgs = await db.get_recent_context(chat_id, limit=120)
+    if len(msgs) < 5:
+        await message.reply("Слишком тихо — хроника собирается минимум от 5 сообщений.")
+        return
+    wait_msg = await message.reply("📜 Собираю хронику безумия…")
+    chat_title = message.chat.title or "Чат"
+    res = await brain.generate_chronicle(chat_title, msgs)
+    text_out = (
+        f"📜 <b>ХРОНИКА БЕЗУМИЯ: {html.escape(res['headline'])}</b>\n\n"
+        f"👥 <b>Персонажи:</b>\n{html.escape(res['characters'])}\n\n"
+        f"🔥 <b>Замес:</b> {html.escape(res['beef'])}\n"
+        f"💬 <b>Цитата выпуска:</b> <i>{html.escape(res['best_quote'])}</i>\n"
+        f"🏁 <b>Итог:</b> {html.escape(res['outcome'])}"
+    )
+    try:
+        await wait_msg.edit_text(text_out, parse_mode="HTML")
+    except Exception:
+        await message.reply(text_out, parse_mode="HTML")
 
 
 @router.message(Command("модель", "model"))
@@ -3981,6 +4065,45 @@ async def _index_message_embedding_bg(
         pass
 
 
+def _build_progressive_steps(text: str, steps: int = 4) -> list[str]:
+    """Split reply text into smooth cumulative word-boundary prefixes."""
+    s = (text or "").strip()
+    if not s or len(s) <= 55:
+        return [s] if s else []
+    words = s.split(" ")
+    if len(words) < 6:
+        return [s]
+    n_steps = min(steps, len(words))
+    out: list[str] = []
+    for i in range(1, n_steps):
+        end_idx = max(1, int(len(words) * (i / n_steps)))
+        part = " ".join(words[:end_idx]).strip()
+        if part and (not out or part != out[-1]):
+            out.append(part)
+    if not out or out[-1] != s:
+        out.append(s)
+    return out
+
+
+async def _send_smooth_reply(target_msg: Message, reply_text: str) -> Message:
+    """Send reply with a smooth progressive reveal when longer than a one-liner."""
+    chunks = _build_progressive_steps(reply_text, steps=4)
+    if len(chunks) <= 1:
+        return await target_msg.reply(html.escape(reply_text), parse_mode="HTML")
+    sent_msg = await target_msg.reply(f"{html.escape(chunks[0])} ▌", parse_mode="HTML")
+    for idx in range(1, len(chunks)):
+        await asyncio.sleep(0.28)
+        is_last = idx == len(chunks) - 1
+        rendered = html.escape(chunks[idx]) if is_last else f"{html.escape(chunks[idx])} ▌"
+        try:
+            await sent_msg.edit_text(rendered, parse_mode="HTML")
+        except Exception:
+            if is_last:
+                return await target_msg.reply(html.escape(reply_text), parse_mode="HTML")
+            break
+    return sent_msg
+
+
 async def _flush_coalesced_ping(chat_id: int) -> None:
     try:
         await asyncio.sleep(MENTION_COALESCE_SEC)
@@ -4131,13 +4254,15 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                 user_relations=await batch.db.get_user_relations(chat_id, last_item.user_id),
                 repeat_note=repeat_note,
                 chat_glossary=await batch.db.get_chat_glossary(chat_id),
+                active_nickname=await batch.db.get_user_active_nickname(chat_id, last_item.user_id),
+                followup_events=await batch.db.pop_due_user_events(chat_id, last_item.user_id),
             )
         if q_vec:
             hist = _RECENT_BOT_QA.setdefault(chat_id, [])
             hist.append((time.time(), q_vec, prompt_text[:150], reply_text[:180]))
             if len(hist) > 8:
                 _RECENT_BOT_QA[chat_id] = hist[-8:]
-        sent_msg = await last_item.message.reply(html.escape(reply_text), parse_mode="HTML")
+        sent_msg = await _send_smooth_reply(last_item.message, reply_text)
         await batch.db.save_message(
             chat_id,
             batch.me.id,
@@ -4252,7 +4377,23 @@ async def on_chat_message(
         return
 
     author_name = _display_name(user.username, user.full_name)
-    if len(text) >= 15 and await db.bump_memory_counter(chat_id, user.id, threshold=25):
+    mem_key = (chat_id, user.id)
+    instant_fact = (
+        len(text) >= 15
+        and bool(_IMPORTANT_FACT_RE.search(text))
+        and (now - _MEMORY_TRIGGER_LAST.get(mem_key, 0.0)) >= 120.0
+    )
+    ev_match = _FUTURE_EVENT_RE.search(text) if len(text) >= 10 else None
+    if ev_match and (now - _EVENT_TRIGGER_LAST.get(mem_key, 0.0)) >= 120.0:
+        _EVENT_TRIGGER_LAST[mem_key] = now
+        when_word = ev_match.group(1).lower()
+        delay_sec = 44 * 3600 if when_word == "послезавтра" else 20 * 3600
+        await db.save_user_event(chat_id, user.id, text[:200], time.time() + delay_sec)
+
+    if instant_fact:
+        _MEMORY_TRIGGER_LAST[mem_key] = now
+        asyncio.create_task(_refresh_user_memory_bg(db, brain, chat_id, user.id, author_name))
+    elif len(text) >= 15 and await db.bump_memory_counter(chat_id, user.id, threshold=25):
         asyncio.create_task(_refresh_user_memory_bg(db, brain, chat_id, user.id, author_name))
     if len(text) >= 8 and await db.bump_chat_summary_counter(chat_id, threshold=30):
         asyncio.create_task(_refresh_chat_summary_bg(db, brain, chat_id))
