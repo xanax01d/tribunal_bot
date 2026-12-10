@@ -851,5 +851,16 @@ async def test_deep_fact_archive_and_forget(tmp_path) -> None:
         assert removed == 2
         assert "Питер" not in await db.get_user_memory(1, 10)
         assert await db.get_fact_archive_list(1, 10) == ["Любит эспрессо"]
+
+        # Media context indexing for bare photo and existing captioned message
+        res_new = await db.upsert_media_context_to_message(
+            1, 555, "[фото: кот на клавиатуре]", user_id=10, username="sanya", full_name="Саня"
+        )
+        assert res_new is not None and "кот на клавиатуре" in res_new[1]
+        await db.save_message(1, 10, "sanya", "Саня", "Смотри сюда", tg_message_id=556)
+        res_upd = await db.upsert_media_context_to_message(
+            1, 556, "[стикер 😂: смеющийся кот]"
+        )
+        assert res_upd is not None and "Смотри сюда" in res_upd[1] and "смеющийся кот" in res_upd[1]
     finally:
         await db.close()

@@ -3077,6 +3077,20 @@ async def cmd_transcribe(message: Message, bot: Bot, brain: TribunalBrain) -> No
 
     author = target.from_user
     author_name = _display_name(author.username, author.full_name) if author else "Участник"
+    if author:
+        media_res = await db.upsert_media_context_to_message(
+            message.chat.id,
+            target.message_id,
+            f"[голосовое: {transcript[:450]}]",
+            user_id=author.id,
+            username=author.username or "",
+            full_name=author.full_name,
+            reply_to_message_id=target.reply_to_message.message_id if target.reply_to_message else None,
+        )
+        if media_res:
+            asyncio.create_task(
+                _index_message_embedding_bg(db, brain, media_res[0], message.chat.id, media_res[1])
+            )
     roast = await brain.roast_voice_transcript(author_name, transcript)
     shown = transcript[:2800] + ("..." if len(transcript) > 2800 else "")
     await wait_msg.edit_text(
@@ -4593,6 +4607,21 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                         desc = await batch.brain.describe_image_brief(ib, mime_type=v_mime)
                         if desc:
                             own_vis_descs.append(f"[Прикреплённое изображение ({v_label}): {desc}]")
+                            if it.message.from_user:
+                                iu = it.message.from_user
+                                mres = await batch.db.upsert_media_context_to_message(
+                                    chat_id,
+                                    it.message.message_id,
+                                    f"[{v_label}: {desc[:350]}]",
+                                    user_id=iu.id,
+                                    username=iu.username or "",
+                                    full_name=iu.full_name,
+                                    reply_to_message_id=it.message.reply_to_message.message_id if it.message.reply_to_message else None,
+                                )
+                                if mres:
+                                    asyncio.create_task(
+                                        _index_message_embedding_bg(batch.db, batch.brain, mres[0], chat_id, mres[1])
+                                    )
                 except Exception as exc:
                     logger.debug("Own media vision skipped: %s", exc)
             if own_vis_descs:
@@ -4617,9 +4646,23 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                                 if quoted_text
                                 else f"[Что изображено ({vis_label}): {img_desc}]"
                             )
-                            if not quoted_author and r_msg_obj and r_msg_obj.from_user:
+                            if r_msg_obj and r_msg_obj.from_user:
                                 ru = r_msg_obj.from_user
-                                quoted_author = _display_name(ru.username, ru.full_name)
+                                if not quoted_author:
+                                    quoted_author = _display_name(ru.username, ru.full_name)
+                                mres = await batch.db.upsert_media_context_to_message(
+                                    chat_id,
+                                    r_msg_obj.message_id,
+                                    f"[{vis_label}: {img_desc[:350]}]",
+                                    user_id=ru.id,
+                                    username=ru.username or "",
+                                    full_name=ru.full_name,
+                                    reply_to_message_id=r_msg_obj.reply_to_message.message_id if r_msg_obj.reply_to_message else None,
+                                )
+                                if mres:
+                                    asyncio.create_task(
+                                        _index_message_embedding_bg(batch.db, batch.brain, mres[0], chat_id, mres[1])
+                                    )
                 except Exception as exc:
                     logger.debug("Chat media vision skipped: %s", exc)
 
@@ -4642,6 +4685,21 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                             fname = "voice.ogg" if voice_src.voice else "video.mp4"
                             transcript = await batch.brain.transcribe_audio_groq(vbytes, filename=fname)
                             if transcript:
+                                if voice_src.from_user:
+                                    vu = voice_src.from_user
+                                    mres = await batch.db.upsert_media_context_to_message(
+                                        chat_id,
+                                        voice_src.message_id,
+                                        f"[голосовое: {transcript[:450]}]",
+                                        user_id=vu.id,
+                                        username=vu.username or "",
+                                        full_name=vu.full_name,
+                                        reply_to_message_id=voice_src.reply_to_message.message_id if voice_src.reply_to_message else None,
+                                    )
+                                    if mres:
+                                        asyncio.create_task(
+                                            _index_message_embedding_bg(batch.db, batch.brain, mres[0], chat_id, mres[1])
+                                        )
                                 if voice_src is last_item.message:
                                     prompt_text = f"{prompt_text}\n[Расшифровка голосового: {transcript[:800]}]".strip()
                                 else:

@@ -3789,3 +3789,48 @@ class Database:
                 await self.set_user_memory(chat_id, user_id, "\n".join(kept))
         await self.conn.commit()
         return removed
+
+    async def upsert_media_context_to_message(
+        self,
+        chat_id: int,
+        tg_message_id: int,
+        note: str,
+        *,
+        user_id: int = 0,
+        username: str = "",
+        full_name: str = "",
+        reply_to_message_id: Optional[int] = None,
+    ) -> Optional[tuple[int, str]]:
+        """Attach recognized image/voice text to an existing message row or insert a new one for RAG."""
+        clean_note = (note or "").strip()[:500]
+        if not clean_note or not tg_message_id:
+            return None
+        cur = await self.conn.execute(
+            "SELECT id, text FROM messages WHERE chat_id = ? AND tg_message_id = ? ORDER BY id DESC LIMIT 1",
+            (chat_id, tg_message_id),
+        )
+        row = await cur.fetchone()
+        if row:
+            msg_id = int(row["id"])
+            old_txt = str(row["text"] or "").strip()
+            if clean_note.lower() in old_txt.lower():
+                return None
+            new_txt = f"{old_txt}\n{clean_note}".strip()[:2000] if old_txt else clean_note
+            await self.conn.execute(
+                "UPDATE messages SET text = ? WHERE id = ?",
+                (new_txt, msg_id),
+            )
+            await self.conn.commit()
+            return msg_id, new_txt
+        if user_id <= 0:
+            return None
+        msg_id = await self.save_message(
+            chat_id,
+            user_id,
+            username,
+            full_name,
+            clean_note,
+            tg_message_id=tg_message_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+        return (msg_id, clean_note) if msg_id > 0 else None
