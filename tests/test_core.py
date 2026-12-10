@@ -864,3 +864,21 @@ async def test_deep_fact_archive_and_forget(tmp_path) -> None:
         assert res_upd is not None and "Смотри сюда" in res_upd[1] and "смеющийся кот" in res_upd[1]
     finally:
         await db.close()
+
+
+def test_cot_anti_cliche_quota_guard_and_html_code() -> None:
+    from bot.llm import _bigram_overlap
+    from bot.handlers.roast import _render_tg_html
+
+    assert _bigram_overlap("привет как дела друг мой", "привет как дела друг мой") == 1.0
+    assert _bigram_overlap("совсем другой текст", "привет как дела друг мой") == 0.0
+
+    b = TribunalBrain(api_key="")
+    assert b.can_run_background() is True
+    b._last_live_reply_at = 10**12
+    assert b.can_run_background() is False
+
+    rendered = _render_tg_html("Смотри `x < 10` и:\n```python\nprint('a < b')\n```")
+    assert "<code>x &lt; 10</code>" in rendered
+    assert '<pre><code class="language-python">print(\'a &lt; b\')</code></pre>' in rendered
+    assert "&amp;lt;" not in rendered

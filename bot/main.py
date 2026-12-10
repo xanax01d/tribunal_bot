@@ -54,6 +54,9 @@ async def _embeddings_backfill_watcher(db: Database, brain: TribunalBrain) -> No
     await asyncio.sleep(10)
     while True:
         try:
+            if not brain.can_run_background():
+                await asyncio.sleep(15)
+                continue
             batch = await db.get_unembedded_messages(limit=20)
             if not batch:
                 await asyncio.sleep(120)
@@ -76,6 +79,9 @@ async def _memory_consolidation_watcher(db: Database, brain: TribunalBrain) -> N
     await asyncio.sleep(120)
     while True:
         try:
+            if not brain.can_run_background():
+                await asyncio.sleep(15)
+                continue
             stale = await db.get_stale_user_memories(
                 min_age_seconds=259200, min_length=220, limit=10
             )

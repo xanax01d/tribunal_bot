@@ -51,6 +51,7 @@ from bot.images import (
     quote_image_to_sticker_png,
 )
 from bot.llm import (
+    CHAT_FALLBACK_REPLY,
     FALLBACK_TITLES,
     TribunalBrain,
     _should_use_web_search,
@@ -1797,6 +1798,8 @@ async def _refresh_user_memory_bg(
     db: Database, brain: TribunalBrain, chat_id: int, user_id: int, author_name: str
 ) -> str:
     try:
+        if not brain.can_run_background():
+            return ""
         rows = await db.get_user_context(chat_id, user_id, limit=30)
         texts = [str(r["text"]) for r in rows if str(r.get("text") or "").strip()]
         if not texts:
@@ -3418,6 +3421,8 @@ async def _refresh_user_memory_bg(
     db: Database, brain: TribunalBrain, chat_id: int, user_id: int, author_name: str
 ) -> str:
     try:
+        if not brain.can_run_background():
+            return ""
         rows = await db.get_user_context(chat_id, user_id, limit=30)
         texts = [str(r["text"]) for r in rows if str(r.get("text") or "").strip()]
         if not texts:
@@ -4352,28 +4357,67 @@ def _split_reply_parts(text: str, max_len: int = 1200) -> list[str]:
     return parts
 
 
+_CODE_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)\n?(.*?)```", flags=re.S)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _render_tg_html(text: str) -> str:
+    """Safely convert Markdown ```code``` blocks and `inline` spans into Telegram HTML."""
+    s = text or ""
+    if "`" not in s:
+        return html.escape(s)
+
+    out_parts: list[str] = []
+    pos = 0
+    for m in _CODE_BLOCK_RE.finditer(s):
+        before = s[pos : m.start()]
+        if before:
+            out_parts.append(
+                _INLINE_CODE_RE.sub(
+                    lambda im: f"<code>{im.group(1)}</code>",
+                    html.escape(before),
+                )
+            )
+        lang = (m.group(1) or "").strip()
+        code_body = html.escape((m.group(2) or "").strip("\n"))
+        if lang:
+            out_parts.append(f'<pre><code class="language-{html.escape(lang)}">{code_body}</code></pre>')
+        else:
+            out_parts.append(f"<pre><code>{code_body}</code></pre>")
+        pos = m.end()
+
+    tail = s[pos:]
+    if tail:
+        # Note: escape first, then replace `inline` backticks (backticks are untouched by html.escape)
+        escaped_tail = html.escape(tail)
+        out_parts.append(
+            _INLINE_CODE_RE.sub(lambda im: f"<code>{im.group(1)}</code>", escaped_tail)
+        )
+    return "".join(out_parts)
+
+
 async def _send_smooth_reply(target_msg: Message, reply_text: str) -> Message:
     """Send reply in clean parts if long, with smooth progressive reveal per part."""
     parts = _split_reply_parts(reply_text, max_len=1200)
     if not parts:
-        return await target_msg.reply(html.escape(reply_text or "…"), parse_mode="HTML")
+        return await target_msg.reply(_render_tg_html(reply_text or "…"), parse_mode="HTML")
     last_sent: Optional[Message] = None
     for part_idx, part in enumerate(parts):
         anchor_msg = target_msg if part_idx == 0 else (last_sent or target_msg)
         chunks = _build_progressive_steps(part, steps=4)
         if len(chunks) <= 1:
-            last_sent = await anchor_msg.reply(html.escape(part), parse_mode="HTML")
+            last_sent = await anchor_msg.reply(_render_tg_html(part), parse_mode="HTML")
             continue
         sent_msg = await anchor_msg.reply(f"{html.escape(chunks[0])} ▌", parse_mode="HTML")
         for idx in range(1, len(chunks)):
             await asyncio.sleep(0.28)
             is_last = idx == len(chunks) - 1
-            rendered = html.escape(chunks[idx]) if is_last else f"{html.escape(chunks[idx])} ▌"
+            rendered = _render_tg_html(chunks[idx]) if is_last else f"{html.escape(chunks[idx])} ▌"
             try:
                 await sent_msg.edit_text(rendered, parse_mode="HTML")
             except Exception:
                 if is_last:
-                    sent_msg = await anchor_msg.reply(html.escape(part), parse_mode="HTML")
+                    sent_msg = await anchor_msg.reply(_render_tg_html(part), parse_mode="HTML")
                 break
         last_sent = sent_msg
     assert last_sent is not None
@@ -4855,15 +4899,16 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
             if len(hist) > 8:
                 _RECENT_BOT_QA[chat_id] = hist[-8:]
         sent_msg = await _send_smooth_reply(last_item.message, reply_text)
-        await batch.db.save_message(
-            chat_id,
-            batch.me.id,
-            batch.me.username or "",
-            batch.me.full_name,
-            reply_text,
-            tg_message_id=getattr(sent_msg, "message_id", None),
-            reply_to_message_id=last_item.message.message_id,
-        )
+        if CHAT_FALLBACK_REPLY not in reply_text:
+            await batch.db.save_message(
+                chat_id,
+                batch.me.id,
+                batch.me.username or "",
+                batch.me.full_name,
+                reply_text,
+                tg_message_id=getattr(sent_msg, "message_id", None),
+                reply_to_message_id=last_item.message.message_id,
+            )
     except Exception:
         logger.exception("Failed to flush coalesced ping for chat %s", chat_id)
 

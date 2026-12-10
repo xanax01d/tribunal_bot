@@ -480,6 +480,22 @@ def _format_disentangled_chat(
     return out
 
 
+CHAT_FALLBACK_REPLY = "ты щас сам понял чё высрал, или пояснительную бригаду вызывать?"
+
+
+def _bigram_overlap(a: str, b: str) -> float:
+    """Return Jaccard-like overlap of word bigrams between two short texts."""
+    wa = re.findall(r"[a-zа-яё0-9]{3,}", (a or "").lower())
+    wb = re.findall(r"[a-zа-яё0-9]{3,}", (b or "").lower())
+    if len(wa) < 4 or len(wb) < 4:
+        return 0.0
+    ba = set(zip(wa, wa[1:]))
+    bb = set(zip(wb, wb[1:]))
+    if not ba or not bb:
+        return 0.0
+    return len(ba & bb) / min(len(ba), len(bb))
+
+
 def _sanitize_hallucinated_mentions(text: str, allowed_source: str) -> str:
     """Strip '@' from any @handle in output that did not appear in the input context."""
     s = (text or "").strip()
@@ -942,6 +958,13 @@ class TribunalBrain:
         self._session: Optional[aiohttp.ClientSession] = None
         self._url_cache: dict[str, tuple[float, str]] = {}
         self._web_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
+        self._last_live_reply_at: float = 0.0
+
+    def can_run_background(self, quiet_sec: float = 12.0) -> bool:
+        """Yield LLM quota to live user replies right after recent chat activity."""
+        if self._last_live_reply_at <= 0.0:
+            return True
+        return (time.monotonic() - self._last_live_reply_at) >= quiet_sec
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -3769,6 +3792,7 @@ class TribunalBrain:
         on_stream_chunk: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
+        self._last_live_reply_at = time.monotonic()
         # Dynamic context budget: shrink recent chatter when grounded with URL/web/RAG
         has_grounding = bool(url_context or web_context)
         ctx_limit = 12 if has_grounding else (18 if rag_snippets else 25)
@@ -3906,16 +3930,22 @@ class TribunalBrain:
         ctx_authors = " ".join(m.get("username", "") for m in ctx_slice[-12:])
         preserve_pool = f"{author_name} {quoted_author} {ctx_authors}"
         is_heavy = self._is_complex_query(user_text, url_context, web_context)
+        cot_note = (
+            '\n\nПЕРЕД ОТВЕТОМ заполни скрытое поле "thought" (1 короткая фраза: кто спрашивает, о ком речь, какие факты точны), '
+            'и затем финальный "reply": {"thought": "...", "reply": "..."}'
+            if is_heavy
+            else ""
+        )
         try:
             seen_calls: set[tuple[str, str]] = set()
             tool_observations: list[str] = []
             data: dict[str, Any] = {}
             for step in range(3):
-                step_prompt = user_prompt
+                step_prompt = user_prompt + cot_note
                 if tool_observations:
                     step_prompt += "\n\nРЕЗУЛЬТАТЫ ВЫЗОВАННЫХ ИНСТРУМЕНТОВ:\n" + "\n\n".join(tool_observations)
                     if step == 2:
-                        step_prompt += '\n\nИнструменты больше недоступны. Обязательно верни финальный ответ: {"reply": "..."}'
+                        step_prompt += '\n\nИнструменты больше недоступны. Обязательно верни финальный ответ: {"thought": "...", "reply": "..."}'
                 data = await self._ask_json(
                     system_prompt, step_prompt, heavy=is_heavy or bool(tool_observations)
                 )
@@ -3943,6 +3973,21 @@ class TribunalBrain:
                 break
 
             r = _sanitize_llm_reply(_as_text(data.get("reply")), preserve_text=preserve_pool)
+            if r and recent_bot_replies:
+                cliche_hit = any(_bigram_overlap(r, prev) >= 0.45 for prev in recent_bot_replies[:5] if prev)
+                if cliche_hit:
+                    try:
+                        retry_prompt = (
+                            step_prompt
+                            + f'\n\nСТОП-ПОВТОР: твой черновик "{r[:140]}" повторяет прошлый заход. '
+                            'Перепиши ответ с совершенно другим заходом и формулировкой. Верни JSON: {"reply": "..."}'
+                        )
+                        retry_data = await self._ask_json(system_prompt, retry_prompt, temperature=0.85, heavy=is_heavy)
+                        r2 = _sanitize_llm_reply(_as_text(retry_data.get("reply")), preserve_text=preserve_pool)
+                        if r2:
+                            r = r2
+                    except Exception:
+                        pass
             if r:
                 if _looks_truncated(r):
                     self._truncations += 1
@@ -3961,7 +4006,7 @@ class TribunalBrain:
                     return cleaned
         except Exception as exc:
             logger.warning("Chat reply fallback used: %s", exc)
-        return f"{author_name}, ты щас сам понял чё высрал, или пояснительную бригаду вызывать?"
+        return f"{author_name}, {CHAT_FALLBACK_REPLY}"
 
     async def fact_check(
         self,
