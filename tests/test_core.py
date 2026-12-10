@@ -643,3 +643,42 @@ async def test_db_stale_memory_and_clean_digest(tmp_path) -> None:
     assert "ничего не пропустил" in empty_digest
     same_short = await brain.consolidate_memory_with_ttl("Саня", "• Короткий факт")
     assert same_short == "• Короткий факт"
+
+
+@pytest.mark.asyncio
+async def test_economy_perks_and_daily_chat_cap(tmp_path) -> None:
+    from bot.handlers.chaos import _wealth_rank
+
+    assert "Бомж" in _wealth_rank(10)
+    assert "Олигарх" in _wealth_rank(2000)
+
+    db = Database(str(tmp_path / "test_econ.db"), starting_points=100)
+    await db.connect()
+    try:
+        await db.upsert_user(1, 10, "sanya", "Саня")
+        await db.upsert_user(1, 20, "dima", "Дима")
+
+        # Daily chat cap
+        g1 = await db.try_award_chat_points(1, 10, 80, daily_cap=120)
+        g2 = await db.try_award_chat_points(1, 10, 80, daily_cap=120)
+        g3 = await db.try_award_chat_points(1, 10, 10, daily_cap=120)
+        assert (g1, g2, g3) == (80, 40, 0)
+        assert await db.get_daily_chat_earned(1, 10) == 120
+        prof = await db.get_user_profile(1, 10)
+        assert prof is not None and prof.points == 220
+
+        # Persistent perks (timed + charge-based)
+        await db.grant_perk(1, 10, "rob_trap", minutes=60)
+        await db.grant_perk(1, 10, "vote_x3", charges=2)
+        assert await db.get_perk_remaining(1, 10, "rob_trap") > 3000
+        assert await db.get_perk_remaining(1, 10, "vote_x3") == 2
+
+        holders = await db.list_chat_perk_holders(1, ("rob_trap", "vote_x3"), exclude_user_id=20)
+        assert len(holders) == 2
+
+        assert await db.consume_perk(1, 10, "vote_x3") is True
+        assert await db.get_perk_remaining(1, 10, "vote_x3") == 1
+        assert await db.consume_perk(1, 10, "rob_trap") is True
+        assert await db.get_perk_remaining(1, 10, "rob_trap") == 0
+    finally:
+        await db.close()
