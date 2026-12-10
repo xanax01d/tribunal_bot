@@ -1,5 +1,7 @@
 # ⚖️ ТРИБУНАЛ ЧАТА
 
+> **Язык / Language:** [Русский](README.md) | [English](README.en.md)
+
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/aiogram-3.x-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white" alt="aiogram 3" />
@@ -61,6 +63,24 @@ flowchart TD
 - **Персистентная телеметрия**: статистика вызовов, средняя задержка, фолбэки, hedge-победы, обрывы и прогресс RAG-индекса сохраняются в SQLite и не теряются при перезапуске.
 
 ---
+
+### 🎭 Совет нейронок, сценка, хроника и событийная память
+
+```mermaid
+flowchart LR
+    Q["/совет_ии <вопрос>"] --> PAR["Параллельный запрос"]
+    PAR --> M1["OpenRouter"]
+    PAR --> M2["Gemini"]
+    PAR --> M3["Groq"]
+    M1 --> SYN["Синтез: вердикт + где разошлись"]
+    M2 --> SYN
+    M3 --> SYN
+
+    CHAT["Поток сообщений"] -->|"завтра / послезавтра..."| EVT["user_events (таймер)"]
+    EVT -->|"Когда срок наступил"| PING["Подкол при следующем диалоге"]
+    CHAT -->|"каждые 30 сообщ."| GL["chat_glossary + сводка"]
+    CHAT -->|"/сценка или /чтобыло"| OUT2["Пьеса / Хроника по никам"]
+```
 
 ## ✨ Возможности бота
 
