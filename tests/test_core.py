@@ -396,3 +396,86 @@ async def test_pick_chat_reaction_validation() -> None:
 
     brain._ask_json = _fake_bad  # type: ignore[method-assign]
     assert await brain.pick_chat_reaction("@sanya", "Я сегодня реально выиграл катку в соло!") == ""
+
+
+def test_stream_partial_reply_and_tone_detector() -> None:
+    from bot.llm import _detect_user_tone, _extract_partial_json_reply
+
+    buf = '{"reply": "Привет, \\"кент\\", ну ты и выдал'
+    assert _extract_partial_json_reply(buf) == 'Привет, "кент", ну ты и выдал'
+    assert _extract_partial_json_reply('{"other": 1}') == ""
+
+    assert "дерзкий" in _detect_user_tone("ПЁС ТЫ ТУПОЙ!!", [])
+    assert "спокойный" in _detect_user_tone("Как работает этот модуль?", [])
+    assert _detect_user_tone("ну понятно", []) == ""
+
+
+def test_progressive_reveal_steps() -> None:
+    from bot.handlers.roast import _build_progressive_steps
+
+    assert _build_progressive_steps("Коротко.") == ["Коротко."]
+    long_txt = " ".join(f"слово{i}" for i in range(12))
+    steps = _build_progressive_steps(long_txt, steps=4)
+    assert len(steps) == 4
+    assert steps[-1] == long_txt
+    assert len(steps[0]) < len(steps[1]) < len(steps[2]) < len(steps[3])
+
+
+def test_time_context_verbosity_and_fact_trigger() -> None:
+    from datetime import datetime
+    from bot.handlers.roast import _IMPORTANT_FACT_RE
+    from bot.llm import _choose_reply_length_hint, _current_time_context
+
+    dt_night = datetime(2026, 12, 11, 2, 15)  # Friday 02:15
+    t_str = _current_time_context(dt_night)
+    assert "пятница" in t_str and "02:15" in t_str and "ночь" in t_str
+
+    assert "1–2" in _choose_reply_length_hint("жив?")
+    assert "3–4" in _choose_reply_length_hint("x" * 130)
+    assert _choose_reply_length_hint("средний по длине вопрос для бота в этом чате на 50 символов") == ""
+
+    assert _IMPORTANT_FACT_RE.search("пацаны я купил новую тачку") is not None
+    assert _IMPORTANT_FACT_RE.search("просто болтаем про погоду") is None
+
+
+@pytest.mark.asyncio
+async def test_chronicle_nickname_and_followup_events(tmp_path) -> None:
+    import time as _time
+    from bot.handlers.roast import _FUTURE_EVENT_RE
+
+    assert _FUTURE_EVENT_RE.search("завтра у меня собес в 11") is not None
+    assert _FUTURE_EVENT_RE.search("послезавтра экзамен по матану") is not None
+    assert _FUTURE_EVENT_RE.search("просто сижу дома") is None
+
+    db = Database(str(tmp_path / "ev.db"), starting_points=100)
+    await db.connect()
+    try:
+        await db.upsert_user(1, 10, "sanya", "Саня")
+        await db.set_user_nickname(1, 10, "Король отмазок")
+        assert await db.get_user_active_nickname(1, 10) == "Король отмазок"
+
+        now_ts = _time.time()
+        await db.save_user_event(1, 10, "завтра собес в яндекс", now_ts - 60)
+        due = await db.pop_due_user_events(1, 10, now_ts=now_ts)
+        assert due == ["завтра собес в яндекс"]
+        assert await db.pop_due_user_events(1, 10, now_ts=now_ts) == []
+    finally:
+        await db.close()
+
+    brain = TribunalBrain(api_key="")
+    chron = await brain.generate_chronicle("Тест", [{"username": "@sanya", "text": "ну привет"}])
+    assert chron["headline"] and chron["best_quote"]
+
+
+@pytest.mark.asyncio
+async def test_ai_council_and_chat_skit() -> None:
+    brain = TribunalBrain(api_key="")
+    res = await brain.council_of_three_llms("Кто прав?", [])
+    assert res["verdict"] and res["opinions"]
+
+    skit = await brain.generate_chat_skit(
+        "Чат",
+        [("@sanya (Саня)", "• любит питон")],
+        [{"username": "@sanya (Саня)", "text": "Ну я погнал"}],
+    )
+    assert skit["title"] and skit["script"]
