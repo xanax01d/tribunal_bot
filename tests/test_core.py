@@ -880,5 +880,5 @@ def test_cot_anti_cliche_quota_guard_and_html_code() -> None:
 
     rendered = _render_tg_html("Смотри `x < 10` и:\n```python\nprint('a < b')\n```")
     assert "<code>x &lt; 10</code>" in rendered
-    assert '<pre><code class="language-python">print(\'a &lt; b\')</code></pre>' in rendered
+    assert '<pre><code class="language-python">print(&#x27;a &lt; b&#x27;)</code></pre>' in rendered
     assert "&amp;lt;" not in rendered
