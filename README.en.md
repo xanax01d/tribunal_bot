@@ -30,32 +30,12 @@
 
 ## 🧠 LLM Pipeline Architecture
 
-```mermaid
-flowchart TD
-    IN["Message / Ping / Reply"] --> CO["Request Coalescing (1.5s window, up to 6 msgs)"]
-    CO --> BUD["Adaptive Context Budget (10 / 18 / 25 msgs)"]
-    BUD --> CTX["Recent Context + Reply Thread (up to 8 deep)"]
-    BUD --> MEM["user_memory + user_relations + chat_glossary"]
-    BUD --> RAG["User-Scoped Hybrid RAG (Embeddings 256f + Keywords)"]
-    BUD --> MM{"Reply to Media?"}
-    MM -->|"Photo / GIF / Sticker"| VIS["Vision: 3-frame ffmpeg → OpenRouter VL / Gemini"]
-    MM -->|"Voice / Video Note"| WH["Groq Whisper (whisper-large-v3-turbo)"]
-    MM -->|"Text"| GUARD["Prompt Caching + Injection Guard"]
-    CTX --> GUARD
-    MEM --> GUARD
-    RAG --> GUARD
-    VIS --> GUARD
-    WH --> GUARD
-    GUARD --> OR["OpenRouter (meta/muse-ember-1.1:free)"]
-    OR -->|"> 3.5s (Hedged Race)"| GQ["Groq (openai/gpt-oss-120b)"]
-    OR -->|"429 (Quota)"| GEM["Gemini (Key Rotation Pool)"]
-    OR -->|"Invalid JSON"| GQ
-    GEM -->|"Fallback"| GQ
-    OR --> POST["Sanitizer + Truncation Guard + Anti-Echo + Critique"]
-    GEM --> POST
-    GQ --> POST
-    POST --> OUT["Smooth Reveal in Telegram (0.28s) + SQLite Telemetry"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_1_dark.svg">
+    <img alt="LLM Pipeline Architecture" src="docs/diagrams/en_1_light.svg">
+  </picture>
+</p>
 
 <details>
 <summary><b>Deep-dive into AI mechanisms</b></summary>
@@ -73,36 +53,38 @@ flowchart TD
 
 ---
 
-## 🎬 Media Engine, 3-LLM Council & Follow-up Memory
+## 🎭 3-LLM Council, Skit, Chronicle & Follow-up Memory
 
-```mermaid
-flowchart TD
-    LNK["Link in Chat"] -->|"TikTok, Reels, Shorts, X"| YT["Delete Link → yt-dlp MP4 → Send Video"]
-    LNK -->|"/ссылка"| URL["Anti-SSRF → Extract Page or Post → Smooth Summary"]
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_2_dark.svg">
+    <img alt="3-LLM Council, Skit, Chronicle and Follow-up Memory" src="docs/diagrams/en_2_light.svg">
+  </picture>
+</p>
 
-    Q["/совет_ии"] --> PAR["OpenRouter + Gemini + Groq in Parallel"]
-    PAR --> SYN["Final Verdict and Model Disagreements"]
+---
 
-    CHAT["Chat Stream"] -->|"tomorrow / day after"| EVT["user_events → Natural Follow-up Later"]
-    CHAT -->|"/сценка or /чтобыло"| PLAY["Parody Skit or Chronicle by Display Names"]
-```
+## 🎬 Video Downloader & URL Reader
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_3_dark.svg">
+    <img alt="Video Downloader and URL Reader" src="docs/diagrams/en_3_light.svg">
+  </picture>
+</p>
 
 ---
 
 ## ✨ Features & Commands
 
-```mermaid
-flowchart TD
-    CMD["Chat Commands"] -->|"/суд (reply)"| CRT["Duplicate Lock → LLM Analysis → Pillow Mugshot → Vote (25s/45s)"]
-    CRT --> VER["Wiretap / Parrot / Shame Tag / Bribe"]
-
-    CMD -->|"/магазин & /общак"| ECO["Activity + Games → Balance → Defense, Boost & Attack Perks"]
-
-    CMD -->|"/репорт & /админка"| ADM["Admin DM → /совет (quorum) · /лимит · /таймаут · /тихо · /доброта"]
-    ADM --> LLMCTL["LLM Controls: /модель · /сброскд · /статус тест"]
-```
-
 ### ⚖️ Trials, Punishments & Dossiers
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_4_dark.svg">
+    <img alt="Trials, Punishments and Dossiers" src="docs/diagrams/en_4_light.svg">
+  </picture>
+</p>
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
@@ -114,6 +96,13 @@ flowchart TD
 | `/помиловать` | `/pardon` | Early pardon removing active curse and restoring previous tag |
 
 ### 🔥 Content, Roasts, Games & Media
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_5_dark.svg">
+    <img alt="Content, Roasts, Games and Media" src="docs/diagrams/en_5_light.svg">
+  </picture>
+</p>
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
@@ -135,7 +124,21 @@ flowchart TD
 
 ### 🛒 Economy & `/магазин`
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_6_dark.svg">
+    <img alt="Economy and Shop" src="docs/diagrams/en_6_light.svg">
+  </picture>
+</p>
+
 ### 🛡 Admin & LLM Controls
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/en_7_dark.svg">
+    <img alt="Admin and LLM Controls" src="docs/diagrams/en_7_light.svg">
+  </picture>
+</p>
 
 | Command | Description |
 | :--- | :--- |

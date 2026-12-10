@@ -30,32 +30,12 @@
 
 ## 🧠 Архитектура LLM-пайплайна
 
-```mermaid
-flowchart TD
-    IN["Сообщение / пинг / реплай"] --> CO["Request Coalescing (окно 1.5с, до 6 сообщ.)"]
-    CO --> BUD["Адаптивный бюджет (10 / 18 / 25 сообщ.)"]
-    BUD --> CTX["Свежий контекст + Reply Thread (до 8 вглубь)"]
-    BUD --> MEM["user_memory + user_relations + chat_glossary"]
-    BUD --> RAG["Гибридный RAG по user_id (Embeddings 256f + Keywords)"]
-    BUD --> MM{"Реплай на медиа?"}
-    MM -->|"Фото / гифка / стикер"| VIS["Vision: 3 кадра ffmpeg → OpenRouter VL / Gemini"]
-    MM -->|"Голосовое / кружок"| WH["Groq Whisper (whisper-large-v3-turbo)"]
-    MM -->|"Текст"| GUARD["Prompt Caching + Injection Guard"]
-    CTX --> GUARD
-    MEM --> GUARD
-    RAG --> GUARD
-    VIS --> GUARD
-    WH --> GUARD
-    GUARD --> OR["OpenRouter (meta/muse-ember-1.1:free)"]
-    OR -->|"> 3.5с (Hedged Race)"| GQ["Groq (openai/gpt-oss-120b)"]
-    OR -->|"429 (квота)"| GEM["Gemini (ротация ключей)"]
-    OR -->|"Битый JSON"| GQ
-    GEM -->|"Fallback"| GQ
-    OR --> POST["Sanitizer + Truncation Guard + Anti-Echo + Critique"]
-    GEM --> POST
-    GQ --> POST
-    POST --> OUT["Плавный вывод в Telegram (0.28с) + метрики в SQLite"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_1_dark.svg">
+    <img alt="Архитектура LLM-пайплайна" src="docs/diagrams/ru_1_light.svg">
+  </picture>
+</p>
 
 <details>
 <summary><b>Подробный разбор AI-механизмов под капотом</b></summary>
@@ -73,36 +53,38 @@ flowchart TD
 
 ---
 
-## 🎬 Медиа-комбайн, Совет ИИ и событийная память
+## 🎭 Совет нейронок, сценка, хроника и событийная память
 
-```mermaid
-flowchart TD
-    LNK["Ссылка в чате"] -->|"TikTok, Reels, Shorts, X"| YT["Удаление ссылки → yt-dlp MP4 → видео в чат"]
-    LNK -->|"/ссылка"| URL["Anti-SSRF → текст страницы или поста → плавный пересказ"]
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_2_dark.svg">
+    <img alt="Совет нейронок, сценка, хроника и событийная память" src="docs/diagrams/ru_2_light.svg">
+  </picture>
+</p>
 
-    Q["/совет_ии"] --> PAR["OpenRouter + Gemini + Groq параллельно"]
-    PAR --> SYN["Итоговый вердикт и расхождения моделей"]
+---
 
-    CHAT["Поток чата"] -->|"завтра / послезавтра"| EVT["user_events → подкол при следующем диалоге"]
-    CHAT -->|"/сценка или /чтобыло"| PLAY["Мини-пьеса или Хроника по никам"]
-```
+## 🎬 Видео-загрузчик и ридер ссылок
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_3_dark.svg">
+    <img alt="Видео-загрузчик и ридер ссылок" src="docs/diagrams/ru_3_light.svg">
+  </picture>
+</p>
 
 ---
 
 ## ✨ Возможности и команды
 
-```mermaid
-flowchart TD
-    CMD["Команды чата"] -->|"/суд (реплаем)"| CRT["Проверка дубля → Анализ дела → Магшот Pillow → Голосование (25с/45с)"]
-    CRT --> VER["Прослушка / Клоун / Позорный тег / Взятка"]
-
-    CMD -->|"/магазин и /общак"| ECO["Активность + игры → Баланс → Перки защиты, буста и атаки"]
-
-    CMD -->|"/репорт и /админка"| ADM["ЛС админу → /совет (кворум) · /лимит · /таймаут · /тихо · /доброта"]
-    ADM --> LLMCTL["Управление LLM: /модель · /сброскд · /статус тест"]
-```
-
 ### ⚖️ Суд, кары и досье
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_4_dark.svg">
+    <img alt="Суд, кары и досье" src="docs/diagrams/ru_4_light.svg">
+  </picture>
+</p>
 
 | Команда | Алиасы | Что делает |
 | :--- | :--- | :--- |
@@ -114,6 +96,13 @@ flowchart TD
 | `/помиловать` | `/pardon` | Досрочно снимает активную кару и возвращает прежний тег |
 
 ### 🔥 Контент, прожарка, игры и медиа
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_5_dark.svg">
+    <img alt="Контент, прожарка, игры и медиа" src="docs/diagrams/ru_5_light.svg">
+  </picture>
+</p>
 
 | Команда | Алиасы | Что делает |
 | :--- | :--- | :--- |
@@ -135,7 +124,21 @@ flowchart TD
 
 ### 🛒 Экономика и `/магазин`
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_6_dark.svg">
+    <img alt="Экономика и магазин" src="docs/diagrams/ru_6_light.svg">
+  </picture>
+</p>
+
 ### 🛡 Администрирование и управление LLM
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ru_7_dark.svg">
+    <img alt="Администрирование и управление LLM" src="docs/diagrams/ru_7_light.svg">
+  </picture>
+</p>
 
 | Команда | Что делает |
 | :--- | :--- |
