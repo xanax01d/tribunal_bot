@@ -12,6 +12,7 @@ from aiogram import Bot, Router
 from aiogram.filters import Command
 from aiogram.types import Document, Message
 
+from bot.config import is_root_user
 from bot.db import Database
 from bot.handlers.roast import _send_smooth_reply
 from bot.llm import TribunalBrain, _extract_youtube_video_id, extract_text_from_document
@@ -191,3 +192,96 @@ async def cmd_clean_digest(
     except Exception:
         pass
     await _send_smooth_reply(message, digest)
+
+
+def _fmt_uptime(sec: int) -> str:
+    d, rem = divmod(max(0, sec), 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts: list[str] = []
+    if d:
+        parts.append(f"{d}д")
+    if h or d:
+        parts.append(f"{h}ч")
+    parts.append(f"{m}м")
+    if not d and not h:
+        parts.append(f"{s}с")
+    return " ".join(parts)
+
+
+@router.message(Command("health", "диагностика", "diag"))
+async def cmd_health_diagnostics(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    chat_id = message.chat.id
+    allowed = is_root_user(message.from_user)
+    if not allowed and message.chat.type in ("group", "supergroup"):
+        try:
+            m = await bot.get_chat_member(chat_id, uid)
+            allowed = m.status in ("administrator", "creator")
+        except Exception:
+            allowed = False
+    if not allowed:
+        await message.reply("🩺 Диагностика доступна только админам чата.")
+        return
+
+    rep = brain.get_status_report()
+    diag = await db.get_diagnostics_stats(
+        chat_id if message.chat.type in ("group", "supergroup") else None
+    )
+    emb_total = diag["emb_total"]
+    emb_done = diag["emb_done"]
+    rag_pct = int((emb_done * 100) / emb_total) if emb_total > 0 else 100
+    db_mb = diag["db_size_bytes"] / (1024 * 1024)
+
+    cooldowns: dict[str, int] = rep.get("cooldowns") or {}
+    stats: dict[str, dict[str, int]] = rep.get("stats") or {}
+    model_lines: list[str] = []
+    # Sort models by ok count desc, then err count
+    sorted_models = sorted(
+        stats.items(),
+        key=lambda kv: (int(kv[1].get("ok", 0)), -int(kv[1].get("err", 0))),
+        reverse=True,
+    )
+    for mname, st in sorted_models[:8]:
+        ok = int(st.get("ok", 0))
+        err = int(st.get("err", 0))
+        tot_ms = int(st.get("total_ms", 0))
+        avg_ms = (tot_ms // ok) if ok > 0 else 0
+        cd_sec = cooldowns.get(mname, 0)
+        cd_note = f" | ⏸ {cd_sec}с" if cd_sec > 0 else ""
+        icon = "🟢" if ok > 0 and cd_sec == 0 else ("🟡" if cd_sec > 0 else "🔴")
+        model_lines.append(
+            f"{icon} <code>{html.escape(mname)}</code>: {ok} ok / {err} err"
+            + (f" (~{avg_ms} мс)" if avg_ms else "")
+            + cd_note
+        )
+    if not model_lines:
+        model_lines.append("<i>Запросов к моделям ещё не было.</i>")
+
+    providers = []
+    if rep.get("openrouter_configured"):
+        providers.append("OpenRouter")
+    if rep.get("groq_configured"):
+        providers.append(f"Groq×{rep.get('groq_keys_count', 1)}")
+    if rep.get("gemini_configured"):
+        providers.append(f"Gemini×{rep.get('gemini_keys_count', 1)}")
+
+    text = (
+        f"🩺 <b>ДИАГНОСТИКА ТРИБУНАЛА</b>\n"
+        f"⏱ Аптайм: <b>{_fmt_uptime(int(rep.get('uptime_sec', 0)))}</b>\n"
+        f"💾 БД: <b>{db_mb:.2f} МБ</b> | Юзеры: <b>{diag['users_count']}</b> | "
+        f"Сообщения: <b>{diag['messages_count']}</b>\n"
+        f"🧠 RAG-индекс: <b>{emb_done}/{emb_total} ({rag_pct}%)</b> | "
+        f"Досье: <b>{diag['memories_count']}</b> | Перки: <b>{diag['active_perks_count']}</b>\n"
+        f"🔌 Провайдеры: <b>{', '.join(providers) or 'нет'}</b>\n"
+        f"📊 Запросы: <b>{rep.get('total_requests', 0)}</b> | "
+        f"Fallback: <b>{rep.get('fallback_uses', 0)}</b> | "
+        f"Hedged wins: <b>{rep.get('hedged_wins', 0)}</b> | "
+        f"Обрывы: <b>{rep.get('truncations', 0)}</b>\n\n"
+        f"<b>Модели:</b>\n" + "\n".join(model_lines)
+    )
+    await message.reply(text, parse_mode="HTML")

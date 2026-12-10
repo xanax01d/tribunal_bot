@@ -3377,3 +3377,36 @@ class Database:
         cache: dict[tuple[int, int], str] = getattr(self, "_user_memory_cache", {})
         cache.pop((chat_id, user_id), None)
         self._user_memory_cache = cache
+
+    async def get_diagnostics_stats(self, chat_id: Optional[int] = None) -> dict[str, int]:
+        """Collect compact DB & RAG health metrics for /health diagnostics."""
+        import os
+
+        now = time.time()
+        if chat_id is not None:
+            u_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM users WHERE chat_id = ?", (chat_id,))).fetchone())[0])
+            m_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id = ?", (chat_id,))).fetchone())[0])
+            mem_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM user_memory WHERE chat_id = ? AND length(facts_text) > 0", (chat_id,))).fetchone())[0])
+            p_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM user_perks WHERE chat_id = ? AND (expires_at = 0 OR expires_at > ?)", (chat_id, now))).fetchone())[0])
+        else:
+            u_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM users")).fetchone())[0])
+            m_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM messages")).fetchone())[0])
+            mem_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM user_memory WHERE length(facts_text) > 0")).fetchone())[0])
+            p_cnt = int((await (await self.conn.execute("SELECT COUNT(*) FROM user_perks WHERE expires_at = 0 OR expires_at > ?", (now,))).fetchone())[0])
+
+        emb_done, emb_total = await self.get_embedding_stats(chat_id)
+        db_size = 0
+        try:
+            if self.path and self.path != ":memory:" and os.path.exists(self.path):
+                db_size = os.path.getsize(self.path)
+        except OSError:
+            pass
+        return {
+            "users_count": u_cnt,
+            "messages_count": m_cnt,
+            "memories_count": mem_cnt,
+            "active_perks_count": p_cnt,
+            "emb_done": emb_done,
+            "emb_total": emb_total,
+            "db_size_bytes": db_size,
+        }

@@ -683,6 +683,10 @@ async def test_economy_perks_and_daily_chat_cap(tmp_path) -> None:
 
         await db.set_user_memory(1, 10, "• Тестовый факт")
         await db.save_message(1, 10, "sanya", "Саня", "Привет всем в этом чате")
+        diag_before = await db.get_diagnostics_stats(1)
+        assert diag_before["users_count"] == 2
+        assert diag_before["messages_count"] == 1
+        assert diag_before["memories_count"] == 1
         await db.remove_chat_user(1, 10)
         assert await db.get_user_profile(1, 10) is None
         assert await db.get_user_memory(1, 10) == ""
