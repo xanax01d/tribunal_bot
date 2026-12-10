@@ -627,10 +627,11 @@ class Database:
             return fname
         return str(row["username"] or "user")
 
-    async def get_recent_context(self, chat_id: int, limit: int = 15) -> list[dict[str, str]]:
+    async def get_recent_context(self, chat_id: int, limit: int = 15) -> list[dict[str, object]]:
         cursor = await self.conn.execute(
             """
-            SELECT m.user_id, m.username, m.text, u.username AS u_username, u.full_name AS u_full_name
+            SELECT m.user_id, m.username, m.text, m.tg_message_id, m.reply_to_message_id, m.created_at,
+                   u.username AS u_username, u.full_name AS u_full_name
             FROM messages m
             LEFT JOIN users u ON m.chat_id = u.chat_id AND m.user_id = u.user_id
             WHERE m.chat_id = ?
@@ -640,7 +641,16 @@ class Database:
             (chat_id, limit),
         )
         rows = await cursor.fetchall()
-        return [{"username": self._format_ctx_author(r), "text": r["text"]} for r in reversed(rows)]
+        return [
+            {
+                "username": self._format_ctx_author(r),
+                "text": r["text"],
+                "tg_msg_id": int(r["tg_message_id"]) if r["tg_message_id"] is not None else 0,
+                "reply_to_id": int(r["reply_to_message_id"]) if r["reply_to_message_id"] is not None else 0,
+                "created_at": float(r["created_at"] or 0.0),
+            }
+            for r in reversed(rows)
+        ]
 
     async def get_user_context(
         self, chat_id: int, *user_ids: int, limit: int = 20

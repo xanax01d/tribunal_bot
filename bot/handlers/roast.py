@@ -4239,6 +4239,23 @@ async def _maybe_react_bg(
         pass
 
 
+_COREF_PRONOUN_RE = re.compile(
+    r"\b(?:он|его|ему|им|нём|нем|она|её|ее|ей|ней|они|их|чел|чувак)\b",
+    flags=re.I,
+)
+
+
+def _enrich_coreference(text: str, reply_to_author: str) -> str:
+    """Attach replied author name to pronoun-heavy text before embedding for RAG."""
+    t = (text or "").strip()
+    a = (reply_to_author or "").strip()
+    if not t or not a:
+        return t
+    if _COREF_PRONOUN_RE.search(t):
+        return f"[про {a}] {t}"
+    return t
+
+
 async def _index_message_embedding_bg(
     db: Database, brain: TribunalBrain, msg_id: int, chat_id: int, text: str
 ) -> None:
@@ -4732,9 +4749,11 @@ async def on_chat_message(
         return
 
     saved_text = text
+    reply_author_clean = ""
     if message.reply_to_message and message.reply_to_message.from_user:
         r_u = message.reply_to_message.from_user
         r_alias = db.USER_NAME_ALIASES.get(r_u.id, r_u.full_name)
+        reply_author_clean = (r_alias or r_u.username or "").strip()
         r_tag = f"@{r_u.username} ({r_alias})" if r_u.username and r_alias else (f"@{r_u.username}" if r_u.username else r_alias)
         if r_tag:
             saved_text = f"[в ответ {r_tag}] {text}"
@@ -4751,7 +4770,8 @@ async def on_chat_message(
         reply_to_message_id=reply_to_tg_id,
     )
     if len(text) >= 15 and saved_msg_id > 0:
-        asyncio.create_task(_index_message_embedding_bg(db, brain, saved_msg_id, chat_id, text))
+        rag_text = _enrich_coreference(text, reply_author_clean)
+        asyncio.create_task(_index_message_embedding_bg(db, brain, saved_msg_id, chat_id, rag_text))
 
     now = time.monotonic()
     pts_key = (chat_id, user.id)

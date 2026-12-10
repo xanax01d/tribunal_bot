@@ -769,3 +769,22 @@ async def test_rag_window_rerank_and_smart_routing(tmp_path) -> None:
         assert len(await db.list_chat_glossaries(min_length=100)) == 1
     finally:
         await db.close()
+
+
+def test_thread_disentanglement_and_coreference() -> None:
+    from bot.llm import _format_disentangled_chat
+    from bot.handlers.roast import _enrich_coreference
+
+    msgs = [
+        {"username": "Саня", "text": "Как починить докер?", "tg_msg_id": 100, "reply_to_id": 0, "created_at": 10.0},
+        {"username": "Лена", "text": "Смотрите какой кот смешной", "tg_msg_id": 101, "reply_to_id": 0, "created_at": 15.0},
+        {"username": "Дима", "text": "Перезапусти контейнер", "tg_msg_id": 102, "reply_to_id": 100, "created_at": 20.0},
+        {"username": "Вася", "text": "Ахах, реально смешной кот", "tg_msg_id": 103, "reply_to_id": 101, "created_at": 25.0},
+    ]
+    out = _format_disentangled_chat(msgs, active_author="Саня")
+    assert "ТЕКУЩАЯ ВЕТКА РАЗГОВОРА" in out
+    assert "ПАРАЛЛЕЛЬНЫЕ ВЕТКИ В ЧАТЕ" in out
+    assert "Как починить докер?" in out.split("ПАРАЛЛЕЛЬНЫЕ ВЕТКИ")[0]
+
+    assert _enrich_coreference("он вчера опять слился", "Саня") == "[про Саня] он вчера опять слился"
+    assert _enrich_coreference("сегодня хорошая погода", "Саня") == "сегодня хорошая погода"

@@ -397,6 +397,89 @@ def _format_context_with_budget(
     return "\n".join(formatted)
 
 
+def _format_disentangled_chat(
+    messages: list[dict[str, Any]], active_author: str = ""
+) -> str:
+    """Group interleaved chat messages into logical reply/topic threads so LLM avoids mixing topics."""
+    if not messages:
+        return "В чате пока тишина."
+    n = len(messages)
+    has_ids = any(int(m.get("tg_msg_id") or 0) > 0 for m in messages)
+    if not has_ids or n < 4:
+        return "\n".join(f"{m['username']}: {m['text']}" for m in messages)
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    tg_to_idx: dict[int, int] = {}
+    for i, m in enumerate(messages):
+        tid = int(m.get("tg_msg_id") or 0)
+        if tid > 0:
+            tg_to_idx[tid] = i
+
+    for i, m in enumerate(messages):
+        rid = int(m.get("reply_to_id") or 0)
+        if rid > 0 and rid in tg_to_idx:
+            union(i, tg_to_idx[rid])
+
+    # Attach non-reply consecutive messages from same author or close timestamps (<90s)
+    last_by_author: dict[str, int] = {}
+    for i, m in enumerate(messages):
+        uname = str(m.get("username") or "")
+        rid = int(m.get("reply_to_id") or 0)
+        ts = float(m.get("created_at") or 0.0)
+        if rid <= 0 and uname in last_by_author:
+            prev_i = last_by_author[uname]
+            prev_ts = float(messages[prev_i].get("created_at") or 0.0)
+            if ts == 0.0 or prev_ts == 0.0 or (ts - prev_ts) <= 150.0:
+                union(i, prev_i)
+        if uname:
+            last_by_author[uname] = i
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    # Collapse singleton threads (<2 msgs without replies) into a single background bucket if many exist
+    threads: list[list[int]] = sorted(groups.values(), key=lambda g: g[-1])
+    if len(threads) <= 1:
+        return "\n".join(f"{m['username']}: {m['text']}" for m in messages)
+
+    # Identify active thread (last thread containing active_author, or the latest thread)
+    active_idx = len(threads) - 1
+    if active_author:
+        low_a = active_author.lower()
+        for idx in range(len(threads) - 1, -1, -1):
+            if any(low_a in str(messages[i].get("username") or "").lower() for i in threads[idx]):
+                active_idx = idx
+                break
+
+    active_lines = [f"{messages[i]['username']}: {messages[i]['text']}" for i in threads[active_idx]]
+    other_blocks: list[str] = []
+    t_num = 1
+    for idx, idxs in enumerate(threads):
+        if idx == active_idx:
+            continue
+        lines = [f"  {messages[i]['username']}: {messages[i]['text']}" for i in idxs]
+        other_blocks.append(f"[Ветка #{t_num}]\n" + "\n".join(lines))
+        t_num += 1
+
+    out = "=== ТЕКУЩАЯ ВЕТКА РАЗГОВОРА ===\n" + "\n".join(active_lines)
+    if other_blocks:
+        out += "\n\n=== ПАРАЛЛЕЛЬНЫЕ ВЕТКИ В ЧАТЕ ===\n" + "\n".join(other_blocks)
+    return out
+
+
 def _sanitize_hallucinated_mentions(text: str, allowed_source: str) -> str:
     """Strip '@' from any @handle in output that did not appear in the input context."""
     s = (text or "").strip()
@@ -3689,9 +3772,7 @@ class TribunalBrain:
         has_grounding = bool(url_context or web_context)
         ctx_limit = 12 if has_grounding else (18 if rag_snippets else 25)
         ctx_slice = context_messages[-ctx_limit:]
-        chat_block = "\n".join(
-            f"{m['username']}: {m['text']}" for m in ctx_slice
-        ) or "В чате пока тишина."
+        chat_block = _format_disentangled_chat(ctx_slice, active_author=author_name)
         chat_texts_set = {(m.get("text") or "").strip() for m in ctx_slice}
         dedup_quotes = [q for q in author_quotes if q.strip() not in chat_texts_set][:6]
         quotes_block = "\n".join(f'- "{q}"' for q in dedup_quotes) or "Нет архивных цитат."
@@ -4139,6 +4220,7 @@ class TribunalBrain:
             "Ты — модуль долгосрочной памяти чат-бота. "
             "Обнови краткое фактическое досье участника и его связи с другими людьми в чате по новым сообщениям (учитывай пометки [в ответ ...]).\n"
             "1) facts: реальные устойчивые факты, увлечения, игры/работу, привычки, локальные мемы (4–7 коротких пунктов через '• ', до 550 символов). "
+            "Если новый факт ПРОТИВОРЕЧИТ старому (сменил город, работу, девайс, статус или планы) — ЗАМЕНЯЙ устаревший факт новым, а не храни оба. "
             "Если факт временный (болезнь, поездка, экзамен, дедлайн), добавляй пометку даты [на ДД.ММ].\n"
             "2) relations: 1–3 коротких пункта, с кем этот участник чаще всего общается, кентуется, спорит или кого подкалывает (если явно видно из переписки, иначе пустая строка).\n"
             "Не выдумывай ничего от себя.\n"
@@ -4828,7 +4910,7 @@ class TribunalBrain:
         sys_p = (
             "Ты — модуль очистки и консолидации долгосрочной памяти чат-бота.\n"
             "Тебе даны текущие факты об участнике и сегодняшняя дата.\n"
-            "1) Объедини дубликаты и пересекающиеся пункты.\n"
+            "1) Объедини дубликаты и пересекающиеся пункты. Если два факта противоречат друг другу (например, старый и новый город/работа/девайс/статус) — оставь только более свежий/актуальный.\n"
             "2) Удали явно устаревшие временные состояния и прошедшие события "
             "(например, «завтра экзамен», «на этой неделе болеет», пометки с прошедшими датами), "
             "сохранив устойчивые долгосрочные факты (работа, интересы, город, привычки, локальные мемы).\n"
