@@ -17,6 +17,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile,
+    FSInputFile,
     CallbackQuery,
     ChatMemberUpdated,
     InlineKeyboardButton,
@@ -60,6 +61,124 @@ MENTION_COALESCE_MAX_ITEMS = 6
 _REACTION_LAST_AT: dict[int, float] = {}
 _MEMORY_TRIGGER_LAST: dict[tuple[int, int], float] = {}
 _EVENT_TRIGGER_LAST: dict[tuple[int, int], float] = {}
+_TIKTOK_LAST_AT: dict[int, float] = {}
+_TIKTOK_URL_RE = re.compile(
+    r"https?://(?:(?:www|m|vm|vt)\.)?tiktok\.com/[^\s<>\"'\)\]]+",
+    flags=re.IGNORECASE,
+)
+_SOCIAL_VIDEO_URL_RE = re.compile(
+    r"https?://(?:"
+    r"(?:(?:www|m|vm|vt)\.)?tiktok\.com/[^\s<>\"'\)\]]+"
+    r"|(?:www\.)?instagram\.com/(?:reel|reels)/[^\s<>\"'\)\]]+"
+    r"|(?:www\.|m\.)?youtube\.com/shorts/[^\s<>\"'\)\]]+"
+    r"|(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/[^/\s]+/status/\d+[^\s<>\"'\)\]]*"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_tiktok_url(text: str) -> str:
+    m = _TIKTOK_URL_RE.search(text or "")
+    return m.group(0).rstrip(".,;:!?") if m else ""
+
+
+def _extract_social_video_url(text: str) -> str:
+    m = _SOCIAL_VIDEO_URL_RE.search(text or "")
+    return m.group(0).rstrip(".,;:!?") if m else ""
+
+
+async def _download_and_send_tiktok(
+    message: Message, bot: Bot, url: str, explicit_cmd: bool = False
+) -> None:
+    import os
+    import shutil
+    import tempfile
+
+    ytdlp = shutil.which("yt-dlp") or "/usr/local/bin/yt-dlp"
+    if not os.path.exists(ytdlp):
+        if explicit_cmd:
+            await message.reply("На сервере не найден `yt-dlp`.")
+        return
+
+    chat_id = message.chat.id
+    author = (
+        _display_name(message.from_user.username, message.from_user.full_name)
+        if message.from_user
+        else "Участник"
+    )
+    raw_txt = (message.text or message.caption or "").strip()
+    extra_note = raw_txt.replace(url, "").strip()
+    if explicit_cmd:
+        for cmd_prefix in ("/tiktok", "/тикток", "/tt", "/reels", "/shorts", "/video", "/видео"):
+            if extra_note.lower().startswith(cmd_prefix):
+                extra_note = extra_note[len(cmd_prefix):].strip()
+                break
+    caption = f"🎬 {author}" + (f": {extra_note[:200]}" if extra_note else "")
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    try:
+        await bot.send_chat_action(chat_id, "upload_video")
+    except Exception:
+        pass
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_tpl = os.path.join(tmpdir, "tt.%(ext)s")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ytdlp,
+                "--no-playlist",
+                "--max-filesize",
+                "48M",
+                "-f",
+                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                out_tpl,
+                url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        except Exception as exc:
+            logger.debug("TikTok download timeout/error for %s: %s", url, exc)
+            if explicit_cmd:
+                await bot.send_message(chat_id, "Не удалось скачать TikTok (таймаут или ошибка).")
+            return
+
+        files = [
+            os.path.join(tmpdir, fn)
+            for fn in os.listdir(tmpdir)
+            if not fn.endswith(".part") and os.path.isfile(os.path.join(tmpdir, fn))
+        ]
+        if not files:
+            err_s = err_b.decode("utf-8", errors="ignore")[:160] if err_b else ""
+            logger.debug("TikTok no output file for %s: %s", url, err_s)
+            if explicit_cmd:
+                await bot.send_message(chat_id, "Не получилось вытянуть видео (возможно, слайдшоу, приватное или > 48 МБ).")
+            return
+
+        video_path = max(files, key=os.path.getsize)
+        if os.path.getsize(video_path) > 49 * 1024 * 1024:
+            if explicit_cmd:
+                await bot.send_message(chat_id, "Видео тяжелее 49 МБ — Telegram не пропустит.")
+            return
+
+        try:
+            await bot.send_video(
+                chat_id=chat_id,
+                video=FSInputFile(video_path),
+                caption=caption,
+                supports_streaming=True,
+            )
+        except Exception as exc:
+            logger.warning("TikTok send_video failed: %s", exc)
+            if explicit_cmd:
+                await bot.send_message(chat_id, "Видео скачалось, но не отправилось в чат.")
 _FUTURE_EVENT_RE = re.compile(
     r"\b(завтра|послезавтра)\s+(?:у\s+меня\s+)?(?:будет\s+)?(собес\w*|интервью|экзамен\w*|зач[её]т\w*|поездк\w*|рейс\w*|пол[её]т\w*|защит\w*|встреч\w*|свидани\w*|операци\w*|др|день\s+рождения|выступлени\w*|турнир\w*|тест\w*|переезд\w*)",
     flags=re.IGNORECASE,
@@ -2008,6 +2127,63 @@ async def cmd_chat_skit(
         await wait_msg.edit_text(out, parse_mode="HTML")
     except Exception:
         await message.reply(out, parse_mode="HTML")
+
+
+@router.message(Command("tiktok", "тикток", "tt", "reels", "shorts", "video", "видео"))
+async def cmd_tiktok(message: Message, bot: Bot) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    probe = parts[1].strip() if len(parts) > 1 else ""
+    if not probe and message.reply_to_message:
+        probe = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+    url = _extract_social_video_url(probe)
+    if not url:
+        await message.reply(
+            "Кинь ссылку на TikTok, Reels, Shorts или X после команды (или реплаем): <code>/tt https://...</code>",
+            parse_mode="HTML",
+        )
+        return
+    await _download_and_send_tiktok(message, bot, url, explicit_cmd=True)
+
+
+@router.message(Command("ссылка", "url", "tldr"))
+async def cmd_read_url(
+    message: Message, bot: Bot, db: Database, brain: TribunalBrain
+) -> None:
+    if not message.from_user:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    raw_arg = parts[1].strip() if len(parts) > 1 else ""
+    reply_txt = ""
+    if message.reply_to_message:
+        reply_txt = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+
+    probe = raw_arg or reply_txt
+    if "http://" not in probe.lower() and "https://" not in probe.lower():
+        if raw_arg and reply_txt:
+            probe = f"{raw_arg}\n{reply_txt}"
+        else:
+            await message.reply(
+                "Кинь ссылку после команды или ответь реплаем на сообщение со ссылкой: <code>/ссылка https://...</code>",
+                parse_mode="HTML",
+            )
+            return
+
+    wait_msg = await message.reply("🔗 Открываю ссылку и читаю содержимое…")
+    url_context = await brain.fetch_url_preview(probe)
+    if not url_context:
+        try:
+            await wait_msg.edit_text("Не удалось прочитать ссылку (закрыта, не текст или таймаут).")
+        except Exception:
+            pass
+        return
+
+    question = raw_arg if ("http://" not in raw_arg.lower() and "https://" not in raw_arg.lower() and raw_arg) else ""
+    reply_text = await brain.summarize_url_content(url_context, question=question)
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    await _send_smooth_reply(message, reply_text)
 
 
 @router.message(Command("чтобыло", "хроника", "catchup"))
@@ -4085,23 +4261,151 @@ def _build_progressive_steps(text: str, steps: int = 4) -> list[str]:
     return out
 
 
+def _split_reply_parts(text: str, max_len: int = 1200) -> list[str]:
+    """Split a long reply into clean parts on paragraph or sentence boundaries."""
+    s = (text or "").strip()
+    if len(s) <= max_len:
+        return [s] if s else []
+    parts: list[str] = []
+    while len(s) > max_len:
+        cut = max(
+            s.rfind("\n\n", 0, max_len),
+            s.rfind("\n", 0, max_len),
+            s.rfind(". ", 0, max_len),
+            s.rfind("! ", 0, max_len),
+            s.rfind("? ", 0, max_len),
+        )
+        if cut < max_len // 3:
+            cut = s.rfind(" ", 0, max_len)
+        if cut <= 0:
+            cut = max_len
+        else:
+            cut += 1
+        parts.append(s[:cut].strip())
+        s = s[cut:].strip()
+    if s:
+        parts.append(s)
+    return parts
+
+
 async def _send_smooth_reply(target_msg: Message, reply_text: str) -> Message:
-    """Send reply with a smooth progressive reveal when longer than a one-liner."""
-    chunks = _build_progressive_steps(reply_text, steps=4)
-    if len(chunks) <= 1:
-        return await target_msg.reply(html.escape(reply_text), parse_mode="HTML")
-    sent_msg = await target_msg.reply(f"{html.escape(chunks[0])} ▌", parse_mode="HTML")
-    for idx in range(1, len(chunks)):
-        await asyncio.sleep(0.28)
-        is_last = idx == len(chunks) - 1
-        rendered = html.escape(chunks[idx]) if is_last else f"{html.escape(chunks[idx])} ▌"
+    """Send reply in clean parts if long, with smooth progressive reveal per part."""
+    parts = _split_reply_parts(reply_text, max_len=1200)
+    if not parts:
+        return await target_msg.reply(html.escape(reply_text or "…"), parse_mode="HTML")
+    last_sent: Optional[Message] = None
+    for part_idx, part in enumerate(parts):
+        anchor_msg = target_msg if part_idx == 0 else (last_sent or target_msg)
+        chunks = _build_progressive_steps(part, steps=4)
+        if len(chunks) <= 1:
+            last_sent = await anchor_msg.reply(html.escape(part), parse_mode="HTML")
+            continue
+        sent_msg = await anchor_msg.reply(f"{html.escape(chunks[0])} ▌", parse_mode="HTML")
+        for idx in range(1, len(chunks)):
+            await asyncio.sleep(0.28)
+            is_last = idx == len(chunks) - 1
+            rendered = html.escape(chunks[idx]) if is_last else f"{html.escape(chunks[idx])} ▌"
+            try:
+                await sent_msg.edit_text(rendered, parse_mode="HTML")
+            except Exception:
+                if is_last:
+                    sent_msg = await anchor_msg.reply(html.escape(part), parse_mode="HTML")
+                break
+        last_sent = sent_msg
+    assert last_sent is not None
+    return last_sent
+
+
+def _extract_vision_target(r_msg: Optional[Message]) -> Optional[tuple[object, str, str]]:
+    """Return (telegram_file_obj, mime_type, label) for photo, animation, or sticker."""
+    if r_msg is None:
+        return None
+    if getattr(r_msg, "photo", None):
+        photos = r_msg.photo
+        obj = photos[-2] if len(photos) >= 2 else photos[-1]
+        return obj, "image/jpeg", "фото"
+    if getattr(r_msg, "animation", None):
+        thumb = getattr(r_msg.animation, "thumbnail", None)
+        if thumb is not None:
+            return thumb, "image/jpeg", "гифка"
+        return r_msg.animation, "video/mp4", "гифка"
+    if getattr(r_msg, "sticker", None):
+        st = r_msg.sticker
+        thumb = getattr(st, "thumbnail", None)
+        lbl = f"стикер {getattr(st, 'emoji', '') or ''}".strip()
+        if thumb is not None:
+            return thumb, "image/jpeg", lbl
+        if getattr(st, "is_video", False):
+            return st, "video/webm", lbl
+        if not getattr(st, "is_animated", False):
+            return st, "image/webp", lbl
+    return None
+
+
+async def _extract_frame_via_ffmpeg(video_bytes: bytes) -> bytes:
+    """Extract up to 3 frames from an MP4/WebM animation and stitch into one JPEG strip."""
+    import os
+    import tempfile
+    from PIL import Image
+
+    if not video_bytes:
+        return b""
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+        tmp.write(video_bytes)
+        tmp_path = tmp.name
+    frames: list[Image.Image] = []
+    try:
+        for ts in ("0.15", "0.9", "1.8"):
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-ss",
+                ts,
+                "-i",
+                tmp_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=360:-1",
+                "-f",
+                "image2",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+            if out:
+                try:
+                    im = Image.open(io.BytesIO(out)).convert("RGB")
+                    frames.append(im)
+                except Exception:
+                    pass
+        if not frames:
+            return b""
+        if len(frames) == 1:
+            buf = io.BytesIO()
+            frames[0].save(buf, format="JPEG", quality=85)
+            return buf.getvalue()
+        h = min(im.height for im in frames)
+        resized = [im.resize((max(1, int(im.width * (h / im.height))), h)) for im in frames]
+        total_w = sum(im.width for im in resized)
+        strip = Image.new("RGB", (total_w, h))
+        x = 0
+        for im in resized:
+            strip.paste(im, (x, 0))
+            x += im.width
+        buf = io.BytesIO()
+        strip.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+    except Exception:
+        return b""
+    finally:
         try:
-            await sent_msg.edit_text(rendered, parse_mode="HTML")
+            os.unlink(tmp_path)
         except Exception:
-            if is_last:
-                return await target_msg.reply(html.escape(reply_text), parse_mode="HTML")
-            break
-    return sent_msg
+            pass
 
 
 async def _flush_coalesced_ping(chat_id: int) -> None:
@@ -4198,25 +4502,30 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
 
         async with _typing_loop(batch.bot, chat_id):
             r_msg_obj = last_item.message.reply_to_message
-            if r_msg_obj and r_msg_obj.photo:
+            vis_target = _extract_vision_target(r_msg_obj)
+            if vis_target is not None:
+                vis_obj, vis_mime, vis_label = vis_target
                 try:
-                    photo_obj = r_msg_obj.photo[-2] if len(r_msg_obj.photo) >= 2 else r_msg_obj.photo[-1]
                     buf = io.BytesIO()
-                    await batch.bot.download(photo_obj, destination=buf)
+                    await batch.bot.download(vis_obj, destination=buf)
                     img_bytes = buf.getvalue()
+                    if img_bytes and vis_mime.startswith("video/"):
+                        img_bytes = await _extract_frame_via_ffmpeg(img_bytes)
+                        vis_mime = "image/jpeg"
                     if img_bytes:
-                        img_desc = await batch.brain.describe_image_brief(img_bytes)
+                        img_desc = await batch.brain.describe_image_brief(img_bytes, mime_type=vis_mime)
+                        logger.info("Chat media vision (%s): %s", vis_label, img_desc[:80] if img_desc else "EMPTY")
                         if img_desc:
                             quoted_text = (
-                                f"{quoted_text}\n[Что изображено на фото: {img_desc}]".strip()
+                                f"{quoted_text}\n[Что изображено ({vis_label}): {img_desc}]".strip()
                                 if quoted_text
-                                else f"[Что изображено на фото: {img_desc}]"
+                                else f"[Что изображено ({vis_label}): {img_desc}]"
                             )
-                            if not quoted_author and r_msg_obj.from_user:
+                            if not quoted_author and r_msg_obj and r_msg_obj.from_user:
                                 ru = r_msg_obj.from_user
                                 quoted_author = _display_name(ru.username, ru.full_name)
                 except Exception as exc:
-                    logger.debug("Chat photo vision skipped: %s", exc)
+                    logger.debug("Chat media vision skipped: %s", exc)
             elif r_msg_obj and (r_msg_obj.voice or r_msg_obj.video_note):
                 try:
                     media_obj = r_msg_obj.voice or r_msg_obj.video_note
@@ -4369,6 +4678,15 @@ async def on_chat_message(
         if earned > 0:
             await db.adjust_points(chat_id, user.id, earned)
 
+    tt_url = _extract_social_video_url(text)
+    if (
+        tt_url
+        and (now - _TIKTOK_LAST_AT.get(chat_id, 0.0)) >= 8.0
+        and not await db.is_quiet_now(chat_id)
+    ):
+        _TIKTOK_LAST_AT[chat_id] = now
+        asyncio.create_task(_download_and_send_tiktok(message, bot, tt_url, explicit_cmd=False))
+
     if capture_defense(chat_id, user.id, text):
         return
     if capture_debate_arg(chat_id, user.id, text):
@@ -4423,6 +4741,8 @@ async def on_chat_message(
                         media_kind = "[видео/кружок без подписи]"
                     elif r_msg.voice:
                         media_kind = "[голосовое сообщение]"
+                    elif r_msg.animation:
+                        media_kind = "[гифка]"
                     elif r_msg.sticker:
                         media_kind = f"[стикер {r_msg.sticker.emoji or ''}]".strip()
                     r_txt = media_kind
