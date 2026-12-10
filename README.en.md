@@ -73,57 +73,36 @@ flowchart TD
 
 ---
 
-## 🎭 3-LLM Council, Skit, Chronicle & Follow-up Memory
-
-```mermaid
-flowchart LR
-    Q["/совет_ии (question)"] --> PAR["Parallel Fan-out"]
-    PAR --> M1["OpenRouter"]
-    PAR --> M2["Gemini"]
-    PAR --> M3["Groq"]
-    M1 --> SYN["Synthesizer: Verdict + Disagreements"]
-    M2 --> SYN
-    M3 --> SYN
-
-    CHAT["Chat Stream"] -->|"tomorrow / day after..."| EVT["user_events (Due Timer)"]
-    EVT -->|"When Due"| PING["Natural Follow-up in Next Reply"]
-    CHAT -->|"every 30 msgs"| GL["chat_glossary + Summary"]
-    CHAT -->|"/сценка or /чтобыло"| OUT2["Skit / Chronicle by Display Names"]
-```
-
----
-
-## 🎬 Video Downloader & URL Reader
+## 🎬 Media Engine, 3-LLM Council & Follow-up Memory
 
 ```mermaid
 flowchart TD
-    LNK["Link in Chat"] -->|"TikTok, Reels, Shorts, X"| DEL["Delete Original Link Message"]
-    DEL --> YT["yt-dlp (MP4 up to 48 MB)"]
-    YT --> VID["Send Video to Chat with Author Caption"]
+    LNK["Link in Chat"] -->|"TikTok, Reels, Shorts, X"| YT["Delete Link → yt-dlp MP4 → Send Video"]
+    LNK -->|"/ссылка"| URL["Anti-SSRF → Extract Page or Post → Smooth Summary"]
 
-    LNK -->|"/ссылка (url or reply)"| SSRF["Public IP Check (Anti-SSRF)"]
-    SSRF --> FET["Extract Article or t.me Post Text"]
-    FET --> SUM["LLM Summary (temp 0.45)"]
-    SUM --> SPL["Smooth Multi-Part Reveal"]
+    Q["/совет_ии"] --> PAR["OpenRouter + Gemini + Groq in Parallel"]
+    PAR --> SYN["Final Verdict and Model Disagreements"]
+
+    CHAT["Chat Stream"] -->|"tomorrow / day after"| EVT["user_events → Natural Follow-up Later"]
+    CHAT -->|"/сценка or /чтобыло"| PLAY["Parody Skit or Chronicle by Display Names"]
 ```
 
 ---
 
 ## ✨ Features & Commands
 
-### ⚖️ Trials, Punishments & Dossiers
-
 ```mermaid
 flowchart TD
-    CMD["/суд (reply)"] --> CHK{"Active trial?"}
-    CHK -->|"Yes"| LOCK["Duplicate Lock (/стопсуд)"]
-    CHK -->|"No"| LLM["LLM Case Analysis (temp 0.45)"]
-    LLM --> MUG["Pillow: Mugshot with Avatar"]
-    MUG --> DEF["Defense (25s) and Jury Vote (45s)"]
-    DEF --> V1["Wiretap / Parrot Curse"]
-    DEF --> V2["Shame Tag with Auto-Restore"]
-    DEF --> V3["Acquit / Bribe Roulette"]
+    CMD["Chat Commands"] -->|"/суд (reply)"| CRT["Duplicate Lock → LLM Analysis → Pillow Mugshot → Vote (25s/45s)"]
+    CRT --> VER["Wiretap / Parrot / Shame Tag / Bribe"]
+
+    CMD -->|"/магазин & /общак"| ECO["Activity + Games → Balance → Defense, Boost & Attack Perks"]
+
+    CMD -->|"/репорт & /админка"| ADM["Admin DM → /совет (quorum) · /лимит · /таймаут · /тихо · /доброта"]
+    ADM --> LLMCTL["LLM Controls: /модель · /сброскд · /статус тест"]
 ```
+
+### ⚖️ Trials, Punishments & Dossiers
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
@@ -135,18 +114,6 @@ flowchart TD
 | `/помиловать` | `/pardon` | Early pardon removing active curse and restoring previous tag |
 
 ### 🔥 Content, Roasts, Games & Media
-
-```mermaid
-flowchart TD
-    TRIG["Command or Reply"] --> TXT["Text and Context"]
-    TRIG --> IMG["Photo, GIF or Sticker"]
-    TRIG --> AUD["Voice or Video Note"]
-    TRIG --> WEB["Factual Claim"]
-    TXT --> OUT["Quote Cards, Newspaper, Passport, Skit, Duel"]
-    IMG --> VIS["Vision (/рожа, /разбор, mention)"]
-    AUD --> WH["Groq Whisper (/расшифруй, mention)"]
-    WEB --> FC["Gemini Search (/фактчек)"]
-```
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
@@ -168,27 +135,7 @@ flowchart TD
 
 ### 🛒 Economy & `/магазин`
 
-```mermaid
-flowchart LR
-    ACT["Chat Activity + Trials + Games"] --> BAL["User Balance"]
-    BAL -->|"Buy Perks"| SHOP["/магазин (3 pages)"]
-    BAL <-->|"Taxes, Raids, Deposits"| TR["/общак (Shared Treasury)"]
-    SHOP --> P1["Defense (Immunity, Trap, Reverse Card, Judge Roof)"]
-    SHOP --> P2["Boosts (Vote x3, Magnet x2, Double Sentence)"]
-    SHOP --> P3["Attacks (Hex, Perk Theft, Black Mark)"]
-```
-
 ### 🛡 Admin & LLM Controls
-
-```mermaid
-flowchart TD
-    USR["Member: /репорт"] -->|"Silent Report to DM"| ADM["Admin DM"]
-    ADMC["Admin: /админка"] --> ADM
-    ADM -->|"Chat Settings"| MOD["/лимит, /таймаут, /тихо, /доброта"]
-    ADM -->|"Secret Vote"| VOTE["/совет (ban / kick / mute / unmute by quorum)"]
-    ADMC2["Admin in Chat"] --> ANALYT["/разборка, /поиск, /неделя, /состав"]
-    ADMC2 --> LLMCTL["/модель, /сброскд, /статус тест"]
-```
 
 | Command | Description |
 | :--- | :--- |
