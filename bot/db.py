@@ -2235,6 +2235,54 @@ class Database:
         await self.conn.commit()
         return False
 
+    async def get_stale_user_memories(
+        self, min_age_seconds: int = 259200, min_length: int = 220, limit: int = 10
+    ) -> list[dict[str, object]]:
+        """Return user_memory rows eligible for periodic TTL consolidation."""
+        cutoff = time.time() - min_age_seconds
+        cur = await self.conn.execute(
+            """
+            SELECT um.chat_id, um.user_id, um.facts_text, um.updated_at,
+                   COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Участник') AS display_name
+            FROM user_memory um
+            LEFT JOIN users u ON u.chat_id = um.chat_id AND u.user_id = um.user_id
+            WHERE length(um.facts_text) >= ? AND um.updated_at > 0 AND um.updated_at < ?
+            ORDER BY um.updated_at ASC
+            LIMIT ?
+            """,
+            (min_length, cutoff, limit),
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "chat_id": int(r["chat_id"]),
+                "user_id": int(r["user_id"]),
+                "facts_text": str(r["facts_text"] or ""),
+                "updated_at": float(r["updated_at"] or 0.0),
+                "display_name": str(r["display_name"] or "Участник"),
+            }
+            for r in rows
+        ]
+
+    async def update_consolidated_user_memory(
+        self, chat_id: int, user_id: int, facts_text: str
+    ) -> None:
+        """Persist consolidated/TTL-pruned user facts and refresh cache."""
+        clean = facts_text.strip()[:700]
+        now = time.time()
+        await self.conn.execute(
+            """
+            UPDATE user_memory
+            SET facts_text = ?, updated_at = ?
+            WHERE chat_id = ? AND user_id = ?
+            """,
+            (clean, now, chat_id, user_id),
+        )
+        await self.conn.commit()
+        cache: dict[tuple[int, int], str] = getattr(self, "_user_memory_cache", {})
+        cache[(chat_id, user_id)] = clean
+        self._user_memory_cache = cache
+
     async def get_weekly_summary(self, chat_id: int) -> dict[str, object]:
         since = time.time() - 7 * 86400
         cur_cnt = await self.conn.execute(
