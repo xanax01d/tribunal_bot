@@ -63,7 +63,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Q["/совет_ии <question>"] --> PAR["Parallel Fan-out"]
+    Q["/совет_ии (question)"] --> PAR["Parallel Fan-out"]
     PAR --> M1["OpenRouter"]
     PAR --> M2["Gemini"]
     PAR --> M3["Groq"]
