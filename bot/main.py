@@ -16,7 +16,7 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 from bot.config import load_settings
 from bot.db import Database
-from bot.handlers import chaos, council, court, games, roast
+from bot.handlers import chaos, council, court, fun, games, roast
 from bot.handlers.court import restore_chat_tag
 from bot.llm import TribunalBrain
 from bot.middleware import CooldownMiddleware
@@ -120,6 +120,7 @@ async def main() -> None:
     dp.include_router(chaos.router)
     dp.include_router(games.router)
     dp.include_router(council.router)
+    dp.include_router(fun.router)
     dp.include_router(roast.router)
 
     watcher_task = asyncio.create_task(_expired_titles_watcher(bot, db))
