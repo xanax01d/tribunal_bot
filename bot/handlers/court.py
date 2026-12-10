@@ -32,75 +32,10 @@ router = Router(name="court")
 _CASE_TITLES: dict[int, str] = {}
 # Pending defense sessions keyed by (chat_id, defendant_id).
 _PENDING_DEFENSE: dict[tuple[int, int], tuple[asyncio.Event, list[str]]] = {}
-# Court immunity expiry (monotonic timestamp) keyed by (chat_id, user_id).
-_COURT_IMMUNITY: dict[tuple[int, int], float] = {}
 # Active court session token keyed by chat_id to prevent concurrent courts in one chat.
 _ACTIVE_COURTS: dict[int, object] = {}
 _ACTIVE_COURT_INFO: dict[int, dict[str, Any]] = {}
-
-
-def grant_court_immunity(chat_id: int, user_id: int, minutes: int = 15) -> None:
-    import time
-    _COURT_IMMUNITY[(chat_id, user_id)] = time.monotonic() + minutes * 60
-
-
-def has_court_immunity(chat_id: int, user_id: int) -> int:
-    import time
-    until = _COURT_IMMUNITY.get((chat_id, user_id), 0.0)
-    left = until - time.monotonic()
-    if left <= 0:
-        _COURT_IMMUNITY.pop((chat_id, user_id), None)
-        return 0
-    return int(left)
-
-
-_VOTE_X3: dict[tuple[int, int], int] = {}
-_DOUBLE_VERDICT: dict[tuple[int, int], int] = {}
 _DOUBLE_VERDICT_CASES: set[int] = set()
-
-
-def grant_double_verdict(chat_id: int, user_id: int) -> int:
-    key = (chat_id, user_id)
-    _DOUBLE_VERDICT[key] = _DOUBLE_VERDICT.get(key, 0) + 1
-    return _DOUBLE_VERDICT[key]
-
-
-def has_double_verdict(chat_id: int, user_id: int) -> int:
-    return _DOUBLE_VERDICT.get((chat_id, user_id), 0)
-
-
-def consume_double_verdict(chat_id: int, user_id: int) -> bool:
-    key = (chat_id, user_id)
-    cnt = _DOUBLE_VERDICT.get(key, 0)
-    if cnt <= 0:
-        return False
-    if cnt == 1:
-        _DOUBLE_VERDICT.pop(key, None)
-    else:
-        _DOUBLE_VERDICT[key] = cnt - 1
-    return True
-
-
-def grant_vote_x3(chat_id: int, user_id: int) -> int:
-    key = (chat_id, user_id)
-    _VOTE_X3[key] = _VOTE_X3.get(key, 0) + 1
-    return _VOTE_X3[key]
-
-
-def has_vote_x3(chat_id: int, user_id: int) -> int:
-    return _VOTE_X3.get((chat_id, user_id), 0)
-
-
-def consume_vote_x3(chat_id: int, user_id: int) -> bool:
-    key = (chat_id, user_id)
-    cnt = _VOTE_X3.get(key, 0)
-    if cnt <= 0:
-        return False
-    if cnt == 1:
-        _VOTE_X3.pop(key, None)
-    else:
-        _VOTE_X3[key] = cnt - 1
-    return True
 
 
 def capture_defense(chat_id: int, user_id: int, text: str) -> bool:
@@ -458,6 +393,14 @@ async def _finalize_case_inner(
         order = ["wiretap", "parrot", "title", "acquit"]
         winner = max(order, key=lambda k: counts.get(k, 0))
         mult = 2 if is_double else 1
+        def_rec = await db.get_user(case.chat_id, case.defendant_id)
+        conv_cnt = def_rec.convictions if def_rec else 0
+        recidivist_mult = 1.0 + min(0.5, conv_cnt * 0.1)
+        recidivist_note = (
+            f" <i>(+{int((recidivist_mult - 1) * 100)}% за {conv_cnt} ходок)</i>"
+            if conv_cnt > 0
+            else ""
+        )
         dbl_note = " <b>(⚖️ ДВОЙНОЙ ПРИГОВОР ×2!)</b>" if is_double else ""
 
         if winner == "acquit":
@@ -467,7 +410,7 @@ async def _finalize_case_inner(
                 f"и отпустили с миром (+15 баллов компенсации)."
             )
         elif winner == "wiretap":
-            mins = settings.wiretap_minutes * mult
+            mins = max(1, int(round(settings.wiretap_minutes * mult * recidivist_mult)))
             await db.set_curse(case.chat_id, case.defendant_id, "wiretap", mins)
             await db.add_conviction(case.chat_id, case.defendant_id, case.article)
             if is_double:
@@ -476,10 +419,10 @@ async def _finalize_case_inner(
             verdict_text = (
                 f"🤡 <b>ВИНОВЕН!</b> {html.escape(case.defendant_name)} отправляется "
                 f"<b>на прослушку на {mins} мин.</b> — теперь бот будет "
-                f"переводить каждое его сообщение с пиздабольского!{dbl_note}"
+                f"переводить каждое его сообщение с пиздабольского!{recidivist_note}{dbl_note}"
             )
         elif winner == "parrot":
-            mins = settings.parrot_minutes * mult
+            mins = max(1, int(round(settings.parrot_minutes * mult * recidivist_mult)))
             await db.set_curse(case.chat_id, case.defendant_id, "parrot", mins)
             await db.add_conviction(case.chat_id, case.defendant_id, case.article)
             if is_double:
@@ -487,10 +430,10 @@ async def _finalize_case_inner(
                 await db.adjust_treasury(case.chat_id, 10)
             verdict_text = (
                 f"🦜 <b>ВИНОВЕН!</b> {html.escape(case.defendant_name)} получает "
-                f"<b>режим клоуна-попугая на {mins} мин.</b>!{dbl_note}"
+                f"<b>режим клоуна-попугая на {mins} мин.</b>!{recidivist_note}{dbl_note}"
             )
         else:
-            mins = settings.title_minutes * mult
+            mins = max(1, int(round(settings.title_minutes * mult * recidivist_mult)))
             await db.add_conviction(case.chat_id, case.defendant_id, case.article)
             if is_double:
                 await db.adjust_points(case.chat_id, case.defendant_id, -10)
@@ -500,7 +443,7 @@ async def _finalize_case_inner(
             )
             verdict_text = (
                 f"🏷 <b>ВИНОВЕН!</b> {html.escape(case.defendant_name)} официально "
-                f"присвоен позорный тег: <b>«{html.escape(shame_title)}»</b>!{role_note}{dbl_note}"
+                f"присвоен позорный тег: <b>«{html.escape(shame_title)}»</b>!{role_note}{recidivist_note}{dbl_note}"
             )
 
     if case.message_id:
@@ -617,7 +560,7 @@ async def cmd_court(
         await message.reply("⚖️ Суд сам себя не судит, ты чё охуел?")
         return
 
-    imm_left = has_court_immunity(message.chat.id, defendant.id)
+    imm_left = await db.get_perk_remaining(message.chat.id, defendant.id, "court_immune")
     if imm_left > 0:
         def_n = _display_name(defendant.username, defendant.full_name)
         await message.reply(
@@ -686,7 +629,7 @@ async def cmd_court(
             accusation=analysis.accusation,
         )
         _CASE_TITLES[case_id] = analysis.shame_title
-        if consume_double_verdict(chat_id, plaintiff.id):
+        if await db.consume_perk(chat_id, plaintiff.id, "double_verdict"):
             _DOUBLE_VERDICT_CASES.add(case_id)
 
         avatar_bytes = await _fetch_avatar_bytes(bot, defendant.id)
@@ -792,7 +735,7 @@ async def cb_jury_vote(
             callback.from_user.full_name,
         )
         await db.adjust_points(case.chat_id, callback.from_user.id, 5)
-        if consume_vote_x3(case.chat_id, callback.from_user.id):
+        if await db.consume_perk(case.chat_id, callback.from_user.id, "vote_x3"):
             await db.add_vote_boost(case_id, choice, weight=2)
             boosted_x3 = True
     counts = await db.get_vote_counts(case_id)

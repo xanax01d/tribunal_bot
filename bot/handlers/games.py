@@ -19,7 +19,6 @@ from aiogram.types import (
 
 from bot.config import is_root_user
 from bot.db import Database
-from bot.handlers.court import grant_court_immunity
 from bot.llm import TribunalBrain
 
 router = Router(name="games")
@@ -410,7 +409,7 @@ async def _finish_lootbox(bot: Bot, db: Database, game_id: int) -> None:
                 bal = await db.adjust_points(box.chat_id, box.top_bidder_id, 100)
                 prize = f"💎 <b>ДЖЕКПОТ!</b> Внутри лежало <b>+100 б.</b>! (баланс: {bal} б.)"
             elif roll < 0.55:
-                grant_court_immunity(box.chat_id, box.top_bidder_id, minutes=60)
+                await db.grant_perk(box.chat_id, box.top_bidder_id, "court_immune", minutes=60)
                 prize = "🛡 <b>ЗОЛОТОЙ БИЛЕТ!</b> Иммунитет от /суд на <b>60 минут</b>!"
             elif roll < 0.80:
                 await db.set_curse(box.chat_id, box.top_bidder_id, "wiretap", 3)

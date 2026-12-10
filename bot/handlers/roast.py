@@ -4683,18 +4683,20 @@ async def on_chat_message(
 
     now = time.monotonic()
     pts_key = (chat_id, user.id)
-    if now - _POINTS_LAST_EARNED.get(pts_key, 0.0) >= 5.0:
+    if now - _POINTS_LAST_EARNED.get(pts_key, 0.0) >= 25.0:
         _POINTS_LAST_EARNED[pts_key] = now
-        from bot.handlers.chaos import has_black_mark, has_points_magnet
-        earned = 3 if len(text) >= 15 else 2
-        if has_points_magnet(chat_id, user.id) > 0:
+        earned = 2 if len(text) >= 15 else 1
+        has_magnet = await db.get_perk_remaining(chat_id, user.id, "points_magnet") > 0
+        if has_magnet:
             earned *= 2
-        if has_black_mark(chat_id, user.id) > 0:
+        if await db.get_perk_remaining(chat_id, user.id, "black_mark") > 0:
             tax = max(1, earned // 2)
             earned -= tax
             await db.adjust_treasury(chat_id, tax)
         if earned > 0:
-            await db.adjust_points(chat_id, user.id, earned)
+            await db.try_award_chat_points(
+                chat_id, user.id, earned, daily_cap=240 if has_magnet else 120
+            )
 
     tt_url = _extract_social_video_url(text)
     if (
@@ -4804,9 +4806,8 @@ async def on_chat_message(
                 if user.username and custom_fname and custom_fname != user.username
                 else (custom_fname or author_name)
             )
-            from bot.handlers.chaos import has_judge_roof
             user_in = clean_text or text
-            if has_judge_roof(chat_id, user.id) > 0:
+            if await db.get_perk_remaining(chat_id, user.id, "judge_roof") > 0:
                 user_in = f"{user_in}\n[КРЫША СУДЬИ: этот участник сейчас под твоей защитой — поддержи его и подколи его оппонентов]"
             other_mem_parts: list[str] = []
             seen_other_ids: set[int] = {user.id, me.id}

@@ -24,86 +24,26 @@ from bot.config import Settings, is_root_user
 from bot.db import Database
 from bot.middleware import format_cooldown, normalize_command_name
 from bot.handlers.court import (
-    _COURT_IMMUNITY,
     _build_jury_keyboard,
     _fetch_avatar_bytes,
     _unmute_after_vote,
-    consume_vote_x3,
-    grant_court_immunity,
-    grant_double_verdict,
-    grant_vote_x3,
-    has_court_immunity,
-    has_double_verdict,
-    has_vote_x3,
     restore_chat_tag,
 )
 
-_ROB_TRAPS: dict[tuple[int, int], float] = {}
-
-
-def grant_rob_trap(chat_id: int, user_id: int, minutes: int = 60) -> None:
-    _ROB_TRAPS[(chat_id, user_id)] = time.monotonic() + minutes * 60
-
-
-def has_rob_trap(chat_id: int, user_id: int) -> int:
-    until = _ROB_TRAPS.get((chat_id, user_id), 0.0)
-    left = until - time.monotonic()
-    if left <= 0:
-        _ROB_TRAPS.pop((chat_id, user_id), None)
-        return 0
-    return int(left)
-
-
-def consume_rob_trap(chat_id: int, user_id: int) -> bool:
-    if has_rob_trap(chat_id, user_id) <= 0:
-        return False
-    _ROB_TRAPS.pop((chat_id, user_id), None)
-    return True
-
-
-_JUDGE_ROOF: dict[tuple[int, int], float] = {}
-_POINTS_MAGNET: dict[tuple[int, int], float] = {}
-_BLACK_MARKS: dict[tuple[int, int], float] = {}
 _BARRELS: dict[int, dict[str, object]] = {}
+_TRANSFER_LAST: dict[tuple[int, int], float] = {}
 
 
-def grant_black_mark(chat_id: int, user_id: int, minutes: int = 30) -> None:
-    _BLACK_MARKS[(chat_id, user_id)] = time.monotonic() + minutes * 60
-
-
-def has_black_mark(chat_id: int, user_id: int) -> int:
-    until = _BLACK_MARKS.get((chat_id, user_id), 0.0)
-    left = until - time.monotonic()
-    if left <= 0:
-        _BLACK_MARKS.pop((chat_id, user_id), None)
-        return 0
-    return int(left)
-
-
-def grant_points_magnet(chat_id: int, user_id: int, minutes: int = 30) -> None:
-    _POINTS_MAGNET[(chat_id, user_id)] = time.monotonic() + minutes * 60
-
-
-def has_points_magnet(chat_id: int, user_id: int) -> int:
-    until = _POINTS_MAGNET.get((chat_id, user_id), 0.0)
-    left = until - time.monotonic()
-    if left <= 0:
-        _POINTS_MAGNET.pop((chat_id, user_id), None)
-        return 0
-    return int(left)
-
-
-def grant_judge_roof(chat_id: int, user_id: int, minutes: int = 60) -> None:
-    _JUDGE_ROOF[(chat_id, user_id)] = time.monotonic() + minutes * 60
-
-
-def has_judge_roof(chat_id: int, user_id: int) -> int:
-    until = _JUDGE_ROOF.get((chat_id, user_id), 0.0)
-    left = until - time.monotonic()
-    if left <= 0:
-        _JUDGE_ROOF.pop((chat_id, user_id), None)
-        return 0
-    return int(left)
+def _wealth_rank(points: int) -> str:
+    if points >= 1500:
+        return "👑 Олигарх Трибунала"
+    if points >= 600:
+        return "💎 Магнат"
+    if points >= 200:
+        return "💼 Купец"
+    if points >= 50:
+        return "💵 Работяга"
+    return "🪙 Бомж"
 
 
 async def tick_powder_barrel(message: Message, db: Database) -> None:
@@ -114,7 +54,7 @@ async def tick_powder_barrel(message: Message, db: Database) -> None:
     if not barrel:
         return
     barrel["count"] = int(barrel["count"]) + 1
-    barrel["pot"] = int(barrel["pot"]) + 10
+    barrel["pot"] = int(barrel["pot"]) + 18
     if int(barrel["count"]) < int(barrel["target"]):
         return
 
@@ -434,14 +374,14 @@ async def cmd_rob(message: Message, bot: Bot, db: Database) -> None:
 
     _ROB_LAST[key] = now
     _ROB_TARGET_LAST[target_key] = now
-    if consume_rob_trap(chat_id, target_id):
+    if await db.consume_perk(chat_id, target_id, "rob_trap"):
         robber_prof = await db.get_user_profile(chat_id, robber.id)
-        penalty = min(robber_prof.points if robber_prof else 0, 20)
+        penalty = min(robber_prof.points if robber_prof else 0, 25)
         if penalty > 0:
             await db.adjust_points(chat_id, robber.id, -penalty)
             await db.adjust_points(chat_id, target_id, penalty)
         await message.reply(
-            f"🪤 <b>КАПКАН СРАБОТАЛ!</b> {html.escape(r_name)} полез в карман к {html.escape(target_name)} "
+            f"🪤 <b>КАПКАН СРАБОТАЛ!</b> {html.escape(robber_name)} полез в карман к {html.escape(target_name)} "
             f"и влетел на <b>-{penalty} б.</b> в пользу жертвы!",
             parse_mode="HTML",
         )
@@ -636,8 +576,8 @@ async def cmd_roulette(message: Message, db: Database) -> None:
         except ValueError:
             await message.reply("🎰 Укажи ставку числом, например: <code>/рулетка 20</code>", parse_mode="HTML")
             return
-        if raw_stake < 1 or raw_stake > 500:
-            await message.reply("🎰 Ставка должна быть от 1 до 500 б.!")
+        if raw_stake < 5 or raw_stake > 500:
+            await message.reply("🎰 Ставка должна быть от 5 до 500 б.!")
             return
         stake = raw_stake
 
@@ -662,17 +602,17 @@ async def cmd_roulette(message: Message, db: Database) -> None:
         _ROULETTE_LAST[key] = now
 
     roll = random.random()
-    if roll < 0.05:
-        win = stake * 4
+    if roll < 0.04:
+        win = stake * 3
         bal = await db.adjust_points(chat_id, user.id, win)
         await message.reply(
-            f"🤑 <b>ДЖЕКПОТ x5!!</b> {html.escape(name)} сорвал куш: <b>+{win} б.</b> (баланс: {bal} б.)!",
+            f"🤑 <b>ДЖЕКПОТ ×4!!</b> {html.escape(name)} сорвал куш: <b>+{win} б.</b> (баланс: {bal} б.)!",
             parse_mode="HTML",
         )
-    elif roll < 0.50:
+    elif roll < 0.44:
         bal = await db.adjust_points(chat_id, user.id, stake)
         await message.reply(
-            f"🎰 <b>ЗАНОС x2!</b> {html.escape(name)} выиграл <b>+{stake} б.</b> (баланс: {bal} б.).",
+            f"🎰 <b>ЗАНОС ×2!</b> {html.escape(name)} выиграл <b>+{stake} б.</b> (баланс: {bal} б.).",
             parse_mode="HTML",
         )
     else:
@@ -1085,17 +1025,31 @@ async def cmd_transfer(message: Message, bot: Bot, db: Database) -> None:
         await message.reply("💸 Самому себе или судье переводить нельзя!")
         return
 
+    now = time.monotonic()
+    tr_key = (chat_id, sender.id)
+    if now - _TRANSFER_LAST.get(tr_key, 0.0) < 60.0:
+        left = int(60.0 - (now - _TRANSFER_LAST[tr_key]))
+        await message.reply(f"💸 Подожди {left} сек. перед следующим переводом.")
+        return
+
     prof = await db.get_user_profile(chat_id, sender.id)
     have = prof.points if prof else 0
     if have < amount:
         await message.reply(f"💸 У тебя всего {have} б., не хватает на перевод {amount} б.")
         return
 
+    _TRANSFER_LAST[tr_key] = now
+    is_vip = await db.get_perk_remaining(chat_id, sender.id, "vip_status") > 0
+    fee = 0 if (is_vip or amount < 20) else max(1, amount // 20)
+    received = amount - fee
     s_bal = await db.adjust_points(chat_id, sender.id, -amount)
-    t_bal = await db.adjust_points(chat_id, target_id, amount)
+    t_bal = await db.adjust_points(chat_id, target_id, received)
+    if fee > 0:
+        await db.adjust_treasury(chat_id, fee)
+    fee_note = f" (комиссия {fee} б. → /общак)" if fee > 0 else (" (👑 VIP 0%)" if is_vip else "")
     await message.reply(
         f"💸 <b>ПЕРЕВОД ВЫПОЛНЕН</b>\n"
-        f"{html.escape(sender_name)} скинул <b>{amount} б.</b> → {html.escape(target_name)}\n"
+        f"{html.escape(sender_name)} скинул <b>{received} б.</b> → {html.escape(target_name)}{fee_note}\n"
         f"<i>Баланс: {s_bal} б. / {t_bal} б.</i>",
         parse_mode="HTML",
     )
@@ -1162,27 +1116,27 @@ def _build_shop_kb(owner_id: int, page: int = 0) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    text="🕊 Снять прослушку/клоуна (40 б.)",
+                    text="🕊 Снять прослушку/клоуна (80 б.)",
                     callback_data=f"shop:uncut:{owner_id}",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🛡 Иммунитет от /суд 15м (50 б.)",
+                    text="🛡 Иммунитет от /суд 30м (120 б.)",
                     callback_data=f"shop:immune:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🪤 Капкан 1ч (45 б.)",
+                    text="🪤 Капкан 2ч (100 б.)",
                     callback_data=f"shop:trap:{owner_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="🃏 Карта Реверса (80 б.)",
+                    text="🃏 Карта Реверса (160 б.)",
                     callback_data=f"shop:reverse:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🎭 Крыша судьи 1ч (60 б.)",
+                    text="🎭 Крыша судьи 2ч (120 б.)",
                     callback_data=f"shop:roof:{owner_id}",
                 ),
             ],
@@ -1190,31 +1144,31 @@ def _build_shop_kb(owner_id: int, page: int = 0) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    text="⚡ Голос в суде ×3 (55 б.)",
+                    text="⚡ Голос в суде ×3 (100 б.)",
                     callback_data=f"shop:boost3:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="⚖️ Оправдание +3 (85 б.)",
+                    text="⚖️ Оправдание +3 (150 б.)",
                     callback_data=f"shop:acquit3:{owner_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="⚖️ Двойной приговор (85 б.)",
+                    text="⚖️ Двойной приговор (160 б.)",
                     callback_data=f"shop:doubleverdict:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="💼 Развал дела (110 б.)",
+                    text="💼 Развал дела (220 б.)",
                     callback_data=f"shop:dismiss:{owner_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="🧲 Магнит ×2 30м (75 б.)",
+                    text="🧲 Магнит ×2 1ч (130 б.)",
                     callback_data=f"shop:magnet:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="💣 Пороховая бочка (100 б.)",
+                    text="💣 Пороховая бочка (150 б.)",
                     callback_data=f"shop:barrel:{owner_id}",
                 ),
             ],
@@ -1222,33 +1176,47 @@ def _build_shop_kb(owner_id: int, page: int = 0) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    text="🎰 Налёт на общак (65 б.)",
+                    text="🎰 Налёт на общак (100 б.)",
                     callback_data=f"shop:heist:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🎁 Подарок с подвохом (55 б.)",
+                    text="🎁 Подарок с подвохом (90 б.)",
                     callback_data=f"shop:gift:{owner_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="🎯 Сглаз без суда (90 б.)",
+                    text="🎯 Сглаз без суда (180 б.)",
                     callback_data=f"shop:hex:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🃏 Кража перка (95 б.)",
+                    text="🃏 Кража перка (180 б.)",
                     callback_data=f"shop:stealperk:{owner_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="🧨 Чёрная метка 30м (110 б.)",
+                    text="🧨 Чёрная метка 1ч (180 б.)",
                     callback_data=f"shop:mark:{owner_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🔄 Обнулить ходки (10000 б.)",
+                    text="🔄 Обнулить ходки (1500 б.)",
                     callback_data=f"shop:clean:{owner_id}",
                 ),
+            ],
+        ],
+        [
+            [
+                InlineKeyboardButton(
+                    text="🔰 Премиум-страховка 3д (500 б.)",
+                    callback_data=f"shop:shield3d:{owner_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👑 Статус «Теневой Магнат» 7д (700 б.)",
+                    callback_data=f"shop:vip_status:{owner_id}",
+                )
             ],
         ],
     ]
@@ -1279,7 +1247,7 @@ async def cmd_shop(message: Message, db: Database) -> None:
     pts = prof.points if prof else 0
     rev_cnt = await db.get_reverse_cards(message.chat.id, message.from_user.id)
     extras = await db.get_user_dossier_extras(message.chat.id, message.from_user.id)
-    imm_sec = has_court_immunity(message.chat.id, message.from_user.id)
+    imm_sec = await db.get_perk_remaining(message.chat.id, message.from_user.id, "court_immune")
     imm_line = (
         f"🛡 Иммунитет от /суд: <b>активен (~{max(1, (imm_sec + 59) // 60)} мин.)</b>"
         if imm_sec > 0
@@ -1298,15 +1266,19 @@ async def cmd_shop(message: Message, db: Database) -> None:
     )
 
     kb = _build_shop_kb(message.from_user.id, page=0)
-    trap_sec = has_rob_trap(message.chat.id, message.from_user.id)
-    x3_cnt = has_vote_x3(message.chat.id, message.from_user.id)
-    roof_sec = has_judge_roof(message.chat.id, message.from_user.id)
-    mag_sec = has_points_magnet(message.chat.id, message.from_user.id)
-    dbl_cnt = has_double_verdict(message.chat.id, message.from_user.id)
-    mark_sec = has_black_mark(message.chat.id, message.from_user.id)
+    perks = await db.list_active_perks(message.chat.id, message.from_user.id)
+    trap_sec = perks.get("rob_trap", 0)
+    x3_cnt = perks.get("vote_x3", 0)
+    roof_sec = perks.get("judge_roof", 0)
+    mag_sec = perks.get("points_magnet", 0)
+    dbl_cnt = perks.get("double_verdict", 0)
+    mark_sec = perks.get("black_mark", 0)
+    vip_sec = perks.get("vip_status", 0)
     perks_line = ""
-    if trap_sec > 0 or x3_cnt > 0 or roof_sec > 0 or mag_sec > 0 or dbl_cnt > 0 or mark_sec > 0:
+    if trap_sec > 0 or x3_cnt > 0 or roof_sec > 0 or mag_sec > 0 or dbl_cnt > 0 or mark_sec > 0 or vip_sec > 0:
         bits = []
+        if vip_sec > 0:
+            bits.append(f"👑 магнат (~{max(1, vip_sec // 3600)}ч)")
         if trap_sec > 0:
             bits.append(f"🪤 капкан (~{max(1, (trap_sec + 59) // 60)}м)")
         if x3_cnt > 0:
@@ -1368,7 +1340,7 @@ async def cb_shop(
     name = _display_name(callback.from_user.username, callback.from_user.full_name)
 
     if item == "uncut":
-        cost = 40
+        cost = 80
         curse = await db.get_active_curse(chat_id, user_id)
         has_title, prev_tag = await db.clear_title_and_get_prev(chat_id, user_id)
         if not curse and not has_title:
@@ -1387,19 +1359,19 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "immune":
-        cost = 50
+        cost = 120
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        grant_court_immunity(chat_id, user_id, minutes=15)
-        await callback.answer("Иммунитет активирован на 15 минут!")
+        await db.grant_perk(chat_id, user_id, "court_immune", minutes=30)
+        await callback.answer("Иммунитет активирован на 30 минут!")
         await callback.message.edit_text(
-            f"🛡 {html.escape(name)} купил <b>неприкосновенность от /суд на 15 мин.</b> за {cost} б.!",
+            f"🛡 {html.escape(name)} купил <b>неприкосновенность от /суд на 30 мин.</b> за {cost} б.!",
             parse_mode="HTML",
         )
     elif item == "reverse":
-        cost = 80
+        cost = 160
         rev_cnt = await db.get_reverse_cards(chat_id, user_id)
         if rev_cnt >= 3:
             await callback.answer("Максимум 3 Карты Реверса на руках!", show_alert=True)
@@ -1417,25 +1389,25 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "trap":
-        cost = 45
+        cost = 100
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        grant_rob_trap(chat_id, user_id, minutes=60)
-        await callback.answer("🪤 Капкан поставлен на 1 час!")
+        await db.grant_perk(chat_id, user_id, "rob_trap", minutes=120)
+        await callback.answer("🪤 Капкан поставлен на 2 часа!")
         await callback.message.edit_text(
-            f"🪤 {html.escape(name)} поставил <b>капкан от воров на 1 час</b> за {cost} б.!\n"
-            f"<i>Следующий /ограбить или /взлом по нему влетит на -20 б. в пользу жертвы.</i>",
+            f"🪤 {html.escape(name)} поставил <b>капкан от воров на 2 часа</b> за {cost} б.!\n"
+            f"<i>Следующий /ограбить или /взлом по нему влетит на -25 б. в пользу жертвы.</i>",
             parse_mode="HTML",
         )
     elif item == "boost3":
-        cost = 55
+        cost = 100
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        cnt = grant_vote_x3(chat_id, user_id)
+        cnt = await db.grant_perk(chat_id, user_id, "vote_x3", charges=1)
         await callback.answer(f"⚡ Усилитель ×3 куплен! В запасе: {cnt}")
         await callback.message.edit_text(
             f"⚡ {html.escape(name)} купил <b>усилитель голоса ×3</b> за {cost} б. (в запасе: {cnt})!\n"
@@ -1443,17 +1415,18 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "heist":
-        cost = 65
+        cost = 100
+        treasury = await db.get_treasury(chat_id)
+        if treasury < 60:
+            await callback.answer(f"В общаке всего {treasury} б. (минимум 60 б. для налёта)!", show_alert=True)
+            return
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        treasury = await db.get_treasury(chat_id)
         if random.random() < 0.35:
-            loot = max(30, treasury // 2)
-            taken_from_t = min(treasury, loot)
-            if taken_from_t > 0:
-                await db.adjust_treasury(chat_id, -taken_from_t)
+            loot = min(treasury, max(50, treasury // 3))
+            await db.adjust_treasury(chat_id, -loot)
             bal = await db.adjust_points(chat_id, user_id, loot)
             await callback.answer(f"💰 Куш! +{loot} б.!")
             await callback.message.edit_text(
@@ -1470,7 +1443,7 @@ async def cb_shop(
                 parse_mode="HTML",
             )
     elif item == "hex":
-        cost = 90
+        cost = 180
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1501,7 +1474,7 @@ async def cb_shop(
             reply_markup=InlineKeyboardMarkup(inline_keyboard=pick_rows),
         )
     elif item == "hexpick" and len(parts) == 4:
-        cost = 90
+        cost = 180
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1532,20 +1505,20 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "roof":
-        cost = 60
+        cost = 120
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        grant_judge_roof(chat_id, user_id, minutes=60)
-        await callback.answer("🎭 Крыша судьи активна на 1 час!")
+        await db.grant_perk(chat_id, user_id, "judge_roof", minutes=120)
+        await callback.answer("🎭 Крыша судьи активна на 2 часа!")
         await callback.message.edit_text(
-            f"🎭 {html.escape(name)} купил <b>Крышу судьи на 1 час</b> за {cost} б.!\n"
-            f"<i>Весь час бот впрягается за тебя в чате!</i>",
+            f"🎭 {html.escape(name)} купил <b>Крышу судьи на 2 часа</b> за {cost} б.!\n"
+            f"<i>Весь срок бот впрягается за тебя в чате!</i>",
             parse_mode="HTML",
         )
     elif item == "barrel":
-        cost = 100
+        cost = 150
         if chat_id in _BARRELS:
             await callback.answer("💣 В этом чате уже тикает пороховая бочка!", show_alert=True)
             return
@@ -1564,11 +1537,11 @@ async def cb_shop(
         await callback.message.edit_text(
             f"💣 <b>ПОРОХОВАЯ БОЧКА ЗАЛОЖЕНА!</b>\n"
             f"{html.escape(name)} зарядил бочку за <b>{cost} б.</b> — 10-е сообщение в чате рванёт прослушкой, "
-            f"а весь банк (+10 б. за каждое сообщение) заберёт владелец!",
+            f"а весь банк (+18 б. за каждое сообщение) заберёт владелец!",
             parse_mode="HTML",
         )
     elif item == "dismiss":
-        cost = 110
+        cost = 220
         open_case = await db.get_open_case_for_defendant(chat_id, user_id)
         if not open_case:
             await callback.answer("На тебя сейчас нет открытых дел в суде!", show_alert=True)
@@ -1598,7 +1571,7 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "clean":
-        cost = 10000
+        cost = 1500
         if not prof or prof.convictions <= 0:
             await callback.answer("У тебя и так 0 судимостей в паспорте!", show_alert=True)
             return
@@ -1614,20 +1587,20 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "magnet":
-        cost = 75
+        cost = 130
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        grant_points_magnet(chat_id, user_id, minutes=30)
-        await callback.answer("🧲 Магнит ×2 активирован на 30 минут!")
+        await db.grant_perk(chat_id, user_id, "points_magnet", minutes=60)
+        await callback.answer("🧲 Магнит ×2 активирован на 1 час!")
         await callback.message.edit_text(
-            f"🧲 {html.escape(name)} включил <b>Магнит баллов ×2 на 30 мин.</b> за {cost} б.!\n"
-            f"<i>Все сообщения в чате приносят ему вдвое больше баллов.</i>",
+            f"🧲 {html.escape(name)} включил <b>Магнит баллов ×2 на 1 час</b> за {cost} б.!\n"
+            f"<i>Сообщения приносят вдвое больше баллов (дневной кап увеличен до 240 б.).</i>",
             parse_mode="HTML",
         )
     elif item == "acquit3":
-        cost = 85
+        cost = 150
         open_case = await db.get_open_case_for_defendant(chat_id, user_id)
         if not open_case:
             await callback.answer("На тебя сейчас нет открытых дел в суде!", show_alert=True)
@@ -1661,7 +1634,7 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "gift":
-        cost = 55
+        cost = 90
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1692,7 +1665,7 @@ async def cb_shop(
             reply_markup=InlineKeyboardMarkup(inline_keyboard=pick_rows),
         )
     elif item == "giftpick" and len(parts) == 4:
-        cost = 55
+        cost = 90
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1735,12 +1708,12 @@ async def cb_shop(
                 parse_mode="HTML",
             )
     elif item == "doubleverdict":
-        cost = 85
+        cost = 160
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
         await db.adjust_points(chat_id, user_id, -cost)
-        cnt = grant_double_verdict(chat_id, user_id)
+        cnt = await db.grant_perk(chat_id, user_id, "double_verdict", charges=1)
         await callback.answer(f"⚖️ Двойной приговор куплен! В запасе: {cnt}")
         await callback.message.edit_text(
             f"⚖️ {html.escape(name)} купил <b>Двойной приговор</b> за {cost} б. (в запасе: {cnt})!\n"
@@ -1748,7 +1721,7 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "stealperk":
-        cost = 95
+        cost = 180
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1758,16 +1731,12 @@ async def cb_shop(
             vid = int(r["user_id"])
             if await db.get_reverse_cards(chat_id, vid) > 0:
                 candidates.append((vid, "reverse"))
-            if has_court_immunity(chat_id, vid) > 0:
-                candidates.append((vid, "immune"))
-            if has_rob_trap(chat_id, vid) > 0:
-                candidates.append((vid, "trap"))
-            if has_judge_roof(chat_id, vid) > 0:
-                candidates.append((vid, "roof"))
-            if has_points_magnet(chat_id, vid) > 0:
-                candidates.append((vid, "magnet"))
-            if has_vote_x3(chat_id, vid) > 0:
-                candidates.append((vid, "boost3"))
+        for vid, ptype, _ in await db.list_chat_perk_holders(
+            chat_id,
+            ("court_immune", "rob_trap", "judge_roof", "points_magnet", "vote_x3"),
+            exclude_user_id=user_id,
+        ):
+            candidates.append((vid, ptype))
         if not candidates:
             await callback.answer("🃏 Сейчас ни у кого в чате нет активных перков для кражи!", show_alert=True)
             return
@@ -1780,25 +1749,25 @@ async def cb_shop(
             await db.consume_reverse_card(chat_id, vid)
             await db.add_reverse_card(chat_id, user_id, 1)
             perk_lbl = "🃏 Карту Реверса"
-        elif ptype == "immune":
-            _COURT_IMMUNITY.pop((chat_id, vid), None)
-            grant_court_immunity(chat_id, user_id, minutes=15)
-            perk_lbl = "🛡 Иммунитет от /суд (15м)"
-        elif ptype == "trap":
-            _ROB_TRAPS.pop((chat_id, vid), None)
-            grant_rob_trap(chat_id, user_id, minutes=60)
-            perk_lbl = "🪤 Капкан от воров (1ч)"
-        elif ptype == "roof":
-            _JUDGE_ROOF.pop((chat_id, vid), None)
-            grant_judge_roof(chat_id, user_id, minutes=60)
-            perk_lbl = "🎭 Крышу судьи (1ч)"
-        elif ptype == "magnet":
-            _POINTS_MAGNET.pop((chat_id, vid), None)
-            grant_points_magnet(chat_id, user_id, minutes=30)
-            perk_lbl = "🧲 Магнит баллов ×2 (30м)"
+        elif ptype == "court_immune":
+            await db.consume_perk(chat_id, vid, "court_immune")
+            await db.grant_perk(chat_id, user_id, "court_immune", minutes=30)
+            perk_lbl = "🛡 Иммунитет от /суд (30м)"
+        elif ptype == "rob_trap":
+            await db.consume_perk(chat_id, vid, "rob_trap")
+            await db.grant_perk(chat_id, user_id, "rob_trap", minutes=120)
+            perk_lbl = "🪤 Капкан от воров (2ч)"
+        elif ptype == "judge_roof":
+            await db.consume_perk(chat_id, vid, "judge_roof")
+            await db.grant_perk(chat_id, user_id, "judge_roof", minutes=120)
+            perk_lbl = "🎭 Крышу судьи (2ч)"
+        elif ptype == "points_magnet":
+            await db.consume_perk(chat_id, vid, "points_magnet")
+            await db.grant_perk(chat_id, user_id, "points_magnet", minutes=60)
+            perk_lbl = "🧲 Магнит баллов ×2 (1ч)"
         else:
-            consume_vote_x3(chat_id, vid)
-            grant_vote_x3(chat_id, user_id)
+            await db.consume_perk(chat_id, vid, "vote_x3")
+            await db.grant_perk(chat_id, user_id, "vote_x3", charges=1)
             perk_lbl = "⚡ Усилитель голоса ×3"
         await callback.answer("🃏 Перк украден!")
         await callback.message.edit_text(
@@ -1807,7 +1776,7 @@ async def cb_shop(
             parse_mode="HTML",
         )
     elif item == "mark":
-        cost = 110
+        cost = 180
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1833,12 +1802,12 @@ async def cb_shop(
             )
         await callback.answer("Выбирай цель!")
         await callback.message.edit_text(
-            f"🧨 <b>ЧЁРНАЯ МЕТКА (110 б.)</b>\nВыбери, у кого 30 минут половина доходов будет уходить в /общак:",
+            f"🧨 <b>ЧЁРНАЯ МЕТКА (180 б.)</b>\nВыбери, у кого 1 час половина доходов будет уходить в /общак:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=pick_rows),
         )
     elif item == "markpick" and len(parts) == 4:
-        cost = 110
+        cost = 180
         if pts < cost:
             await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
             return
@@ -1851,19 +1820,48 @@ async def cb_shop(
         )
         await db.adjust_points(chat_id, user_id, -cost)
         if await db.consume_reverse_card(chat_id, target_id):
-            grant_black_mark(chat_id, user_id, minutes=30)
+            await db.grant_perk(chat_id, user_id, "black_mark", minutes=60)
             await callback.answer("🃏 Карта Реверса! Метка отскочила в тебя!")
             await callback.message.edit_text(
                 f"🃏 <b>UNO REVERSE!</b> {html.escape(t_name)} отбил Чёрную метку — "
-                f"теперь 30 минут половина доходов {html.escape(name)} утекает в /общак!",
+                f"теперь 1 час половина доходов {html.escape(name)} утекает в /общак!",
                 parse_mode="HTML",
             )
             return
-        grant_black_mark(chat_id, target_id, minutes=30)
+        await db.grant_perk(chat_id, target_id, "black_mark", minutes=60)
         await callback.answer("🧨 Чёрная метка повешена!")
         await callback.message.edit_text(
-            f"🧨 <b>ЧЁРНАЯ МЕТКА!</b> {html.escape(name)} повесил метку на {html.escape(t_name)} на <b>30 мин.</b> — "
+            f"🧨 <b>ЧЁРНАЯ МЕТКА!</b> {html.escape(name)} повесил метку на {html.escape(t_name)} на <b>1 час</b> — "
             f"половина его доходов теперь утекает в /общак!",
+            parse_mode="HTML",
+        )
+    elif item == "shield3d":
+        cost = 500
+        if pts < cost:
+            await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
+            return
+        await db.adjust_points(chat_id, user_id, -cost)
+        await db.grant_perk(chat_id, user_id, "rob_trap", minutes=72 * 60)
+        await db.grant_perk(chat_id, user_id, "court_immune", minutes=24 * 60)
+        await callback.answer("🔰 Премиум-страховка активирована!")
+        await callback.message.edit_text(
+            f"🔰 <b>ПРЕМИУМ-СТРАХОВКА!</b> {html.escape(name)} оформил защиту за <b>{cost} б.</b>:\n"
+            f"• 🪤 Капкан от воров/хакеров на <b>3 дня</b>\n"
+            f"• 🛡 Иммунитет от /суд на <b>24 часа</b>",
+            parse_mode="HTML",
+        )
+    elif item == "vip_status":
+        cost = 700
+        if pts < cost:
+            await callback.answer(f"Не хватает баллов! Нужно {cost} б., у тебя {pts}.", show_alert=True)
+            return
+        await db.adjust_points(chat_id, user_id, -cost)
+        await db.grant_perk(chat_id, user_id, "vip_status", minutes=7 * 24 * 60)
+        await callback.answer("👑 Статус «Теневой Магнат» выдан на 7 дней!")
+        await callback.message.edit_text(
+            f"👑 <b>ТЕНЕВОЙ МАГНАТ!</b> {html.escape(name)} купил VIP-статус на <b>7 дней</b> за <b>{cost} б.</b>:\n"
+            f"• 0% комиссия на /передать\n"
+            f"• Элитный бейдж в /баланс",
             parse_mode="HTML",
         )
 
@@ -2018,7 +2016,7 @@ async def cmd_epitaph(
     )
 
 
-HACK_COST = 25
+HACK_COST = 20
 _HACK_LAST: dict[tuple[int, int], float] = {}
 
 
@@ -2061,9 +2059,9 @@ async def cmd_hack(message: Message, bot: Bot, db: Database) -> None:
     _HACK_LAST[h_key] = now
     await db.adjust_points(chat_id, hacker.id, -HACK_COST)
 
-    if consume_rob_trap(chat_id, t_id):
+    if await db.consume_perk(chat_id, t_id, "rob_trap"):
         h_after = await db.get_user_profile(chat_id, hacker.id)
-        penalty = min(h_after.points if h_after else 0, 20)
+        penalty = min(h_after.points if h_after else 0, 25)
         if penalty > 0:
             await db.adjust_points(chat_id, hacker.id, -penalty)
             await db.adjust_points(chat_id, t_id, penalty)
@@ -2076,7 +2074,7 @@ async def cmd_hack(message: Message, bot: Bot, db: Database) -> None:
 
     if random.random() < 0.40:
         t_prof = await db.get_user_profile(chat_id, t_id)
-        steal = min(t_prof.points if t_prof else 0, 20)
+        steal = min(t_prof.points if t_prof else 0, random.randint(30, 50))
         if steal > 0:
             await db.adjust_points(chat_id, t_id, -steal)
             await db.adjust_points(chat_id, hacker.id, steal)
@@ -2089,10 +2087,11 @@ async def cmd_hack(message: Message, bot: Bot, db: Database) -> None:
             parse_mode="HTML",
         )
     else:
+        await db.adjust_treasury(chat_id, HACK_COST)
         await message.reply(
             f"🛡 <b>АНТИВИРУС СРАБОТАЛ!</b>\n"
             f"{html.escape(h_name)} спалился при попытке взломать {html.escape(t_name)} "
-            f"и впустую сжёг <b>{HACK_COST} б.</b>!",
+            f"и сжёг <b>{HACK_COST} б.</b> (ушли в /общак)!",
             parse_mode="HTML",
         )
 
@@ -2356,13 +2355,15 @@ async def cmd_tax(message: Message, bot: Bot, db: Database) -> None:
         )
         return
 
-    tax = max(10, t_pts // 5)
+    tax_rate = 25 if t_pts >= 1000 else 20
+    tax = max(10, (t_pts * tax_rate) // 100)
     new_bal = await db.adjust_points(chat_id, t_id, -tax)
     recipients = [p for p in poorest if p[0] != t_id]
     if not recipients:
+        t_bal = await db.adjust_treasury(chat_id, tax)
         await message.reply(
-            f"💼 <b>НАЛОГ НА РОСКОШЬ!</b>\n"
-            f"С {html.escape(t_name)} списано <b>{tax} б.</b> в бюджет суда (осталось {new_bal} б.).",
+            f"💼 <b>НАЛОГ НА РОСКОШЬ ({tax_rate}%)!</b>\n"
+            f"С {html.escape(t_name)} списано <b>{tax} б.</b> в /общак (казна: {t_bal} б., осталось у цели: {new_bal} б.).",
             parse_mode="HTML",
         )
         return
@@ -3009,9 +3010,16 @@ async def cmd_balance(message: Message, db: Database) -> None:
                 ]
             ]
         )
+    earned_today = await db.get_daily_chat_earned(chat_id, user.id)
+    perks = await db.list_active_perks(chat_id, user.id)
+    daily_cap = 240 if perks.get("points_magnet", 0) > 0 else 120
+    vip_badge = " 👑 <b>Теневой Магнат</b>" if perks.get("vip_status", 0) > 0 else ""
+    rank = _wealth_rank(bal)
     await message.reply(
-        f"💰 <b>КОШЕЛЁК: {html.escape(_display_name(user.username, user.full_name))}</b>\n"
+        f"💰 <b>КОШЕЛЁК: {html.escape(_display_name(user.username, user.full_name))}</b>{vip_badge}\n"
+        f"🏅 Статус: <b>{rank}</b>\n"
         f"💵 Баланс: <b>{bal} б.</b>\n"
+        f"💬 За чат сегодня: <b>{earned_today}/{daily_cap} б.</b>\n"
         f"🔥 Стрик бонусов: <b>{streak} дн.</b>\n"
         f"{daily_line}",
         parse_mode="HTML",
@@ -3327,9 +3335,9 @@ async def _start_raid_flow(
         return
 
     treasury = await db.get_treasury(chat_id)
-    if treasury < 40:
+    if treasury < 100:
         await message.reply(
-            f"🏦 В общаке всего <b>{treasury} б.</b> — даже на доширак не хватит (минимум 40 б. для рейда).",
+            f"🏦 В общаке всего <b>{treasury} б.</b> — на дело идти не с чем (минимум 100 б. для рейда).",
             parse_mode="HTML",
         )
         return
@@ -3399,8 +3407,8 @@ async def _finalize_raid_after_delay(bot: Bot, db: Database, raid_id: int) -> No
     else:
         treasury = await db.get_treasury(chat_id)
         names = ", ".join(html.escape(n) for n in members.values())
-        if random.random() < 0.55 and treasury >= 30:
-            loot_total = int(treasury * random.uniform(0.60, 0.85))
+        if random.random() < 0.55 and treasury >= 50:
+            loot_total = int(treasury * random.uniform(0.45, 0.70))
             share = max(1, loot_total // len(members))
             actual_taken = share * len(members)
             left_treasury = await db.adjust_treasury(chat_id, -actual_taken)
