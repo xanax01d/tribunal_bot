@@ -539,3 +539,27 @@ def test_extract_social_video_urls() -> None:
     assert _extract_social_video_url("https://youtube.com/shorts/dQw4w9WgXcQ") == "https://youtube.com/shorts/dQw4w9WgXcQ"
     assert _extract_social_video_url("https://x.com/user/status/1234567890") == "https://x.com/user/status/1234567890"
     assert _extract_social_video_url("https://example.com/article") == ""
+
+
+@pytest.mark.asyncio
+async def test_fun_7_features_fallbacks_and_rpg_card() -> None:
+    from bot.images import generate_rpg_card
+
+    brain = TribunalBrain(api_key="")
+    assert "перекуре" in await brain.translate_adaptive("hello world")
+    treaty = await brain.generate_peace_treaty("Саня", "Дима", [])
+    assert treaty["reason"] and treaty["terms"]
+    rpg = await brain.generate_rpg_class("Саня", "", [])
+    assert rpg["rpg_class"] and set(rpg["stats"].keys()) == {"Духота", "Угар", "Слив", "Харизма"}
+    trailer = await brain.generate_netflix_trailer("Чат", [])
+    assert trailer["title"] and trailer["synopsis"]
+    compat = await brain.analyze_compatibility("Саня", "Дима", "", "", "", "", [])
+    assert 0 <= int(compat["percent"]) <= 100
+    laws = await brain.generate_chat_constitution("Чат", "", [])
+    assert "1." in laws
+    trust = await brain.analyze_trust_index("Саня", 2, 3, [], "")
+    assert 0 <= int(trust["score"]) <= 100
+
+    png = generate_rpg_card(None, "Саня", rpg["rpg_class"], int(rpg["level"]), rpg["perk"], rpg["stats"])
+    img = Image.open(io.BytesIO(png))
+    assert img.size == (760, 520)
