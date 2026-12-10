@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import base64
+import html
+import ipaddress
+import socket
+from urllib.parse import urlparse
 import asyncio
 import json
 import logging
@@ -494,6 +498,76 @@ def _detect_user_tone(user_text: str, author_quotes: list[str]) -> str:
     if "?" in s and not _TROLL_TONE_RE.search(sample) and caps_ratio < 0.25:
         return "Тон собеседника: спокойный/по делу — ответь чётко, по сути вопроса и с лёгкой фирменной иронией без лишней воды."
     return ""
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", flags=re.IGNORECASE)
+
+
+def _extract_first_url(text: str) -> str:
+    m = _URL_RE.search(text or "")
+    return m.group(0).rstrip(".,;:!?") if m else ""
+
+
+def _rewrite_tg_post_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if host in ("t.me", "telegram.me"):
+        m = re.match(r"^/([A-Za-z0-9_]{3,})/(\d+)/?$", parsed.path or "")
+        if m:
+            return f"https://t.me/{m.group(1)}/{m.group(2)}?embed=1"
+    return url
+
+
+def _is_public_http_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        host = parsed.hostname
+        if host.lower() in ("localhost", "127.0.0.1", "::1"):
+            return False
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip_str = info[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_reserved
+                or ip_obj.is_multicast
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _extract_readable_html(raw_html: str, max_chars: int = 1800) -> str:
+    if not raw_html:
+        return ""
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
+    title = html.unescape(re.sub(r"\s+", " ", title_m.group(1))).strip() if title_m else ""
+
+    # Prefer Telegram embed widget text when present.
+    tg_m = re.search(
+        r'<div[^>]+class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
+        raw_html,
+        flags=re.I | re.S,
+    )
+    body_src = tg_m.group(1) if tg_m else raw_html
+    cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", body_src, flags=re.I | re.S)
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"</(p|div|li|h[1-6]|tr)>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if title and title not in cleaned[:200] and not tg_m:
+        out = f"{title}\n{cleaned}" if cleaned else title
+    else:
+        out = cleaned or title
+    return out[:max_chars].strip()
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
@@ -1734,6 +1808,58 @@ class TribunalBrain:
                 ),
             )
 
+    async def fetch_url_preview(self, raw_text: str) -> str:
+        """Safely fetch and extract readable text from the first public HTTP(S) URL."""
+        url = _extract_first_url(raw_text)
+        if not url:
+            return ""
+        target_url = _rewrite_tg_post_url(url)
+        loop = asyncio.get_running_loop()
+        is_safe = await loop.run_in_executor(None, _is_public_http_url, target_url)
+        if not is_safe:
+            return ""
+        try:
+            session = await self._get_session()
+            async with session.get(
+                target_url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; TribunalBot/1.0)"},
+                timeout=aiohttp.ClientTimeout(total=4.5, connect=2.5),
+                allow_redirects=True,
+            ) as resp:
+                if resp.status >= 400:
+                    return ""
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and not any(t in ctype for t in ("text/html", "text/plain", "application/xhtml")):
+                    return ""
+                raw_bytes = await resp.content.read(200_000)
+                raw_text_body = raw_bytes.decode("utf-8", errors="ignore")
+                return _extract_readable_html(raw_text_body, max_chars=1800)
+        except Exception as exc:
+            logger.debug("URL preview skipped for %s: %s", target_url, exc)
+            return ""
+
+    async def summarize_url_content(self, url_context: str, question: str = "") -> str:
+        """Summarize/analyze fetched URL text for /ссылка without triggering chat refusal rules."""
+        ctx = (url_context or "").strip()
+        if not ctx:
+            return "По ссылке пусто — нечего пересказывать."
+        q = (question or "").strip() or "Сделай чёткую выжимку главных мыслей и фактов статьи/поста."
+        sys_p = (
+            "Ты — точный и слегка ироничный обозреватель статей и постов для Telegram-чата. "
+            "Пользователь вызвал команду /ссылка, поэтому ты ОБЯЗАН дать реальный пересказ содержимого по фактам "
+            "(4–7 предложений или коротких буллитов с главными тезисами, цифрами и выводами), без отказа и без воды.\n"
+            'Верни строго JSON: {"summary": "..."}'
+        )
+        usr_p = f"Запрос: {q}\n\nСодержимое страницы:\n{ctx[:1800]}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.45, heavy=True)
+            out = _sanitize_llm_reply(_as_text(data.get("summary")))
+            if out:
+                return out
+        except Exception as exc:
+            logger.warning("URL summary fallback used: %s", exc)
+        return f"Кратко из страницы:\n{ctx[:600]}"
+
     async def describe_image_brief(
         self, image_bytes: bytes, mime_type: str = "image/jpeg"
     ) -> str:
@@ -1742,8 +1868,10 @@ class TribunalBrain:
             return ""
         b64_img = base64.b64encode(image_bytes).decode("ascii")
         prompt = (
-            "Кратко и точно (1-2 предложения на русском) опиши, что изображено на картинке/скрине/меме: "
-            "ключевые объекты, люди, эмоции и весь важный текст на изображении. "
+            "Кратко и точно (1-3 предложения на русском) опиши, что изображено на картинке/скрине/раскадровке гифки: "
+            "ключевые объекты, людей, их мимику/действия, обстановку и весь текст. "
+            "ВАЖНО: называй конкретный фильм, сериал, шоу или персонажа ТОЛЬКО если уверен на 100%; "
+            "если есть малейшие сомнения — НЕ угадывай источник и имена, опиши только реальную сцену и эмоции. "
             'Верни строго JSON: {"desc": "..."}'
         )
 
@@ -1801,7 +1929,7 @@ class TribunalBrain:
 
         if self.api_key:
             try:
-                parsed = await self._ask_vision_json(prompt, image_bytes, mime_type=mime_type)
+                parsed = await self._ask_vision_json(prompt, image_bytes, mime_type=mime_type, use_search=True)
                 desc = _as_text(parsed.get("desc"))
                 if desc:
                     return desc[:400]
@@ -1810,68 +1938,81 @@ class TribunalBrain:
         return ""
 
     async def _ask_vision_json(
-        self, prompt: str, image_bytes: bytes, mime_type: str = "image/jpeg"
+        self, prompt: str, image_bytes: bytes, mime_type: str = "image/jpeg", use_search: bool = False
     ) -> dict[str, Any]:
         """Call Gemini Vision REST API with model fallback and return parsed JSON."""
         if not self.api_key:
             return {}
-        prompt = prompt + self._GLOBAL_STYLE_RULE + kindness_style_rule(get_chat_kindness())
+        if not use_search:
+            prompt = prompt + self._GLOBAL_STYLE_RULE + kindness_style_rule(get_chat_kindness())
         b64_img = base64.b64encode(image_bytes).decode("ascii")
         timeout = aiohttp.ClientTimeout(total=30)
         ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        key_order = self._gemini_key_order()
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             for model_name in [m for m in self._model_chain() if m.startswith("gemini-")]:
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{model_name}:generateContent?key={self.api_key}"
-                )
-                gen_cfg: dict[str, Any] = {
-                    "temperature": 1.0,
-                    "maxOutputTokens": 1200,
-                    "responseMimeType": "application/json",
-                }
-                if "3" in model_name or "2.5" in model_name:
-                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-                payload = {
-                    "contents": [
-                        {
-                            "role": "user",
-                            "parts": [
-                                {"text": prompt},
-                                {
-                                    "inline_data": {
-                                        "mime_type": mime_type,
-                                        "data": b64_img,
-                                    }
-                                },
-                            ],
-                        }
-                    ],
-                    "generationConfig": gen_cfg,
-                    "safetySettings": [
-                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-                    ],
-                }
-                try:
-                    async with session.post(url, json=payload, proxy=self.proxy) as resp:
-                        if resp.status >= 400:
-                            continue
-                        data = await resp.json()
-                    raw = (
-                        data.get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "")
-                    )
-                    parsed = _extract_json(raw)
-                    if parsed:
-                        return parsed
-                except Exception as exc:
-                    logger.warning("Vision model %s failed: %s", model_name, exc)
+                for search_flag in ([True, False] if use_search else [False]):
+                    gen_cfg: dict[str, Any] = {
+                        "temperature": 0.5 if search_flag else 1.0,
+                        "maxOutputTokens": 1200,
+                    }
+                    if not search_flag:
+                        gen_cfg["responseMimeType"] = "application/json"
+                    if "3" in model_name or "2.5" in model_name:
+                        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                    payload = {
+                        "contents": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"text": prompt},
+                                    {
+                                        "inline_data": {
+                                            "mime_type": mime_type,
+                                            "data": b64_img,
+                                        }
+                                    },
+                                ],
+                            }
+                        ],
+                        **({"tools": [{"google_search": {}}]} if search_flag else {}),
+                        "generationConfig": gen_cfg,
+                        "safetySettings": [
+                            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                        ],
+                    }
+                    for idx, gkey in key_order:
+                        url = (
+                            f"https://generativelanguage.googleapis.com/v1beta/models/"
+                            f"{model_name}:generateContent?key={gkey}"
+                        )
+                        try:
+                            async with session.post(url, json=payload, proxy=self.proxy) as resp:
+                                if resp.status >= 400:
+                                    body = await resp.text()
+                                    logger.debug("Vision %s (key#%s, search=%s) HTTP %s: %s", model_name, idx, search_flag, resp.status, body[:120])
+                                    continue
+                                data = await resp.json()
+                            self._gemini_idx = (idx + 1) % max(1, len(key_order))
+                            raw = (
+                                data.get("candidates", [{}])[0]
+                                .get("content", {})
+                                .get("parts", [{}])[0]
+                                .get("text", "")
+                            )
+                            try:
+                                parsed = _extract_json(raw)
+                                if parsed:
+                                    return parsed
+                            except Exception:
+                                if search_flag and raw and raw.strip():
+                                    return {"desc": _sanitize_llm_reply(raw)}
+                        except Exception as exc:
+                            logger.warning("Vision model %s failed: %s", model_name, exc)
         return {}
 
     async def roast_avatar(self, author_name: str, avatar_bytes: bytes) -> str:
@@ -3203,6 +3344,7 @@ class TribunalBrain:
         chat_glossary: str = "",
         active_nickname: str = "",
         followup_events: Optional[list[str]] = None,
+        url_context: str = "",
         on_stream_chunk: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
@@ -3297,7 +3439,11 @@ class TribunalBrain:
             else ""
         )
         tone_hint = _detect_user_tone(user_text, author_quotes)
-        len_hint = _choose_reply_length_hint(user_text)
+        len_hint = (
+            "Объём ответа: разбери содержимое ссылки/поста подробно и по делу (можно 4–7 предложений)."
+            if url_context and len(url_context) >= 400
+            else _choose_reply_length_hint(user_text)
+        )
         time_ctx = _current_time_context()
         meta_hints = "\n".join(x for x in (time_ctx, tone_hint, len_hint) if x)
         tone_block = f"{meta_hints}\n" if meta_hints else ""
@@ -3311,6 +3457,7 @@ class TribunalBrain:
             f"{anti_echo_block}"
             f"{mem_block}"
             f"{thread_block}"
+            f"{('Содержимое открытой ссылки из сообщения:\n' + url_context + '\n\n') if url_context else ''}"
             f"{rag_block}"
             f"Реальные сообщения/цитаты ИМЕННО {author_name} (принадлежат только ему):\n{quotes_block}\n\n"
             f"Общий контекст чата (смотри на авторов перед двоеточием!):\n{chat_block}"
