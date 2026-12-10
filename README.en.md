@@ -25,7 +25,7 @@ flowchart TD
     BUD --> MEM["user_memory + user_relations + chat_glossary"]
     BUD --> RAG["User-Scoped Hybrid RAG (Embeddings 256f + Keywords)"]
     BUD --> MM{"Reply to Media?"}
-    MM -->|"Photo"| VIS["Vision: OpenRouter VL -> Gemini"]
+    MM -->|"Photo / GIF / Sticker"| VIS["Vision: 3-frame ffmpeg -> OpenRouter VL / Gemini"]
     MM -->|"Voice / Video Note"| WH["Groq Whisper (whisper-large-v3-turbo)"]
     MM -->|"Text"| GUARD["Prompt Caching + Injection Guard"]
     CTX --> GUARD
@@ -103,6 +103,20 @@ flowchart LR
 | `/связи` | Leaderboard of sworn rivals and top bounty hunters |
 | `/помиловать` | Early pardon removing active curse and restoring previous tag |
 
+### 🎬 Video Downloader & URL Reader
+
+```mermaid
+flowchart LR
+    LNK["Link in Chat"] -->|"TikTok / Reels / Shorts / X"| DEL["Delete Original Link Message"]
+    DEL --> YT["yt-dlp (MP4, up to 48 MB)"]
+    YT --> VID["Send Video to Chat with Author Caption"]
+
+    LNK -->|"/ссылка (url or reply)"| SSRF["Public IP Check (Anti-SSRF)"]
+    SSRF --> FET["fetch_url_preview (Article or t.me?embed=1)"]
+    FET --> SUM["summarize_url_content (heavy=True, temp=0.45)"]
+    SUM --> SPL["Split by Paragraphs -> Smooth Multi-Part Reveal"]
+```
+
 ### 🔥 Content, Roasts, Games & Media
 
 ```mermaid
@@ -125,6 +139,8 @@ flowchart LR
 | `/чтобыло` *(or `/хроника`)* | "Chronicle of Madness" catch-up: characters, drama, best quote, and outcome |
 | `/совет_ии` *(or `/ai_council`)* | Queries OpenRouter + Gemini + Groq in parallel and synthesizes verdict + clash |
 | `/сценка` *(or `/пьеса`)* | 5–6 line comedic parody play based on recent chat & user memories |
+| `/ссылка` *(or `/url`, `/tldr`)* | SSRF-safe article and `t.me` post summarizer with multi-part smooth reveal |
+| `/tt` *(or `/reels`, `/shorts`, `/video`)* | Downloads TikTok, Instagram Reels, YouTube Shorts, and X/Twitter videos (also auto-triggers in chat and deletes the link) |
 | `/дуэль`, `/рулетка`, `/ограбить`, `/дебаты`, etc. | Mini-games and PvP for chat points (stopped via `/стопигры`) |
 
 ### 🛒 Economy & `/магазин`
@@ -179,6 +195,7 @@ flowchart TD
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+# System deps for GIF Vision & video downloads: ffmpeg and yt-dlp
 cp .env.example .env
 # Fill in BOT_TOKEN and API keys in .env
 python -m bot.main
