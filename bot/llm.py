@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import base64
 import html
+import io
 import ipaddress
 import socket
-from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 import asyncio
 import json
 import logging
@@ -568,6 +572,202 @@ def _extract_readable_html(raw_html: str, max_chars: int = 1800) -> str:
     else:
         out = cleaned or title
     return out[:max_chars].strip()
+
+
+_WEB_SEARCH_HINT_RE = re.compile(
+    r"(?:сколько\s+(?:сейчас\s+)?стоит|курс\s+(?:доллар|евро|рубл|биткоин|btc|eth|ton|юан)|"
+    r"погода\s+(?:в|на)|новости|кто\s+победил|когда\s+выйдет|дата\s+выхода|"
+    r"последняя\s+версия|актуальн|что\s+за\s+фильм|что\s+за\s+игра|что\s+случилось|"
+    r"погугли|найди\s+в\s+(?:инете|интернете|сети|гугле)|загугли|"
+    r"\b(?:2025|2026|сегодня|вчера)\b.*\?)",
+    flags=re.I,
+)
+
+
+def _should_use_web_search(user_text: str) -> bool:
+    """Detect when a chat query likely needs fresh factual info from the web."""
+    txt = (user_text or "").strip()
+    if len(txt) < 8:
+        return False
+    return bool(_WEB_SEARCH_HINT_RE.search(txt))
+
+
+def _extract_youtube_video_id(url: str) -> str:
+    """Extract 11-char YouTube video ID from a URL or text containing a YouTube URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if " " in raw or "\n" in raw or not raw.startswith(("http://", "https://")):
+        extracted = _extract_first_url(raw)
+        if extracted:
+            raw = extracted
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.netloc or "").lower().removeprefix("www.")
+        path = parsed.path or ""
+        if host == "youtu.be":
+            vid = path.strip("/").split("/")[0]
+            return vid if re.match(r"^[A-Za-z0-9_-]{11}$", vid) else ""
+        if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+            if path == "/watch":
+                vid = (parse_qs(parsed.query).get("v") or [""])[0]
+                return vid if re.match(r"^[A-Za-z0-9_-]{11}$", vid) else ""
+            m = re.match(r"^/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})", path)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_ddg_html_results(raw_html: str, max_results: int = 5) -> list[dict[str, str]]:
+    """Parse DuckDuckGo HTML search page into [{title, url, snippet}]."""
+    if not raw_html:
+        return []
+    results: list[dict[str, str]] = []
+    anchor_matches = list(
+        re.finditer(
+            r'<a\b([^>]*class="[^"]*result__a[^"]*"[^>]*)>(.*?)</a>',
+            raw_html,
+            flags=re.I | re.S,
+        )
+    )
+    for idx, m in enumerate(anchor_matches):
+        attrs = m.group(1)
+        raw_title = m.group(2)
+        href_m = re.search(r'href="([^"]+)"', attrs, flags=re.I)
+        if not href_m:
+            continue
+        href = html.unescape(href_m.group(1)).strip()
+        if "uddg=" in href:
+            qs = parse_qs(urlparse(href).query)
+            if qs.get("uddg"):
+                href = unquote(qs["uddg"][0])
+        if not href.startswith(("http://", "https://")):
+            continue
+        title = html.unescape(re.sub(r"<[^>]+>", " ", raw_title)).strip()
+        title = re.sub(r"\s+", " ", title)
+        if not title:
+            continue
+
+        next_start = anchor_matches[idx + 1].start() if idx + 1 < len(anchor_matches) else len(raw_html)
+        window = raw_html[m.end() : min(next_start, m.end() + 1200)]
+        snip_m = re.search(
+            r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>',
+            window,
+            flags=re.I | re.S,
+        )
+        raw_snip = snip_m.group(1) if snip_m else ""
+        snippet = html.unescape(re.sub(r"<[^>]+>", " ", raw_snip)).strip()
+        snippet = re.sub(r"\s+", " ", snippet)
+        results.append({"title": title[:140], "url": href[:300], "snippet": snippet[:320]})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _extract_pdf_text_fallback(file_bytes: bytes, max_chars: int = 12000) -> str:
+    """Best-effort pure-Python PDF text extraction for uncompressed or FlateDecode streams."""
+    chunks: list[str] = []
+    # Optional pypdf / fitz if available in environment
+    try:
+        import pypdf  # type: ignore
+
+        reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+        for page in reader.pages[:20]:
+            t = (page.extract_text() or "").strip()
+            if t:
+                chunks.append(t)
+        if chunks:
+            return "\n\n".join(chunks)[:max_chars]
+    except Exception:
+        pass
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        for page in doc[:20]:
+            t = (page.get_text() or "").strip()
+            if t:
+                chunks.append(t)
+        if chunks:
+            return "\n\n".join(chunks)[:max_chars]
+    except Exception:
+        pass
+
+    # Pure-Python stream scan for simple PDFs
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", file_bytes, flags=re.S):
+        raw_stream = m.group(1)
+        decoded = ""
+        for candidate in (raw_stream,):
+            try:
+                decompressed = zlib.decompressobj().decompress(candidate, 512 * 1024)
+                decoded = decompressed.decode("latin1", errors="ignore")
+                break
+            except Exception:
+                pass
+        if not decoded:
+            decoded = raw_stream.decode("latin1", errors="ignore")
+        if "BT" in decoded and "Tj" in decoded:
+            texts = re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", decoded)
+            if texts:
+                joined = " ".join(
+                    t.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+                    for t in texts
+                )
+                cleaned = re.sub(r"\s+", " ", joined).strip()
+                if len(cleaned) >= 15:
+                    chunks.append(cleaned)
+    return "\n".join(chunks)[:max_chars].strip()
+
+
+def extract_text_from_document(
+    file_bytes: bytes, filename: str, max_chars: int = 12000
+) -> str:
+    """Extract readable text from .txt/.md/.code/.json/.csv/.html/.docx/.pdf bytes."""
+    if not file_bytes:
+        return ""
+    ext = (filename.rsplit(".", 1)[-1].lower() if "." in filename else "").strip()
+    if ext == "docx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+                info = zf.getinfo("word/document.xml")
+                if info.file_size > 5 * 1024 * 1024:
+                    return ""
+                with zf.open(info) as doc_stream:
+                    xml_bytes = doc_stream.read(5 * 1024 * 1024 + 1)
+                if len(xml_bytes) > 5 * 1024 * 1024:
+                    return ""
+            root = ET.fromstring(xml_bytes)
+            paragraphs: list[str] = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    parts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+                    line = "".join(parts).strip()
+                    if line:
+                        paragraphs.append(line)
+            return "\n".join(paragraphs)[:max_chars].strip()
+        except Exception:
+            return ""
+    if ext == "pdf":
+        return _extract_pdf_text_fallback(file_bytes, max_chars=max_chars)
+
+    # Plain-text / code / markup formats
+    text = ""
+    for enc in ("utf-8", "cp1251", "latin-1"):
+        try:
+            text = file_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = file_bytes.decode("utf-8", errors="ignore")
+    if ext in ("html", "htm", "xhtml"):
+        return _extract_readable_html(text, max_chars=max_chars)
+    if ext == "xml":
+        cleaned = re.sub(r"<[^>]+>", " ", text)
+        return re.sub(r"\s+", " ", html.unescape(cleaned)).strip()[:max_chars]
+    return text.strip()[:max_chars]
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
@@ -1808,11 +2008,107 @@ class TribunalBrain:
                 ),
             )
 
+    async def fetch_youtube_context(self, url: str) -> str:
+        """Fetch YouTube video title, author, description and caption transcript without external deps."""
+        vid = _extract_youtube_video_id(url)
+        if not vid:
+            return ""
+        watch_url = f"https://www.youtube.com/watch?v={vid}&hl=ru"
+        try:
+            session = await self._get_session()
+            async with session.get(
+                watch_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                },
+                timeout=aiohttp.ClientTimeout(total=6.0, connect=3.0),
+            ) as resp:
+                if resp.status >= 400:
+                    return ""
+                page_html = await resp.text(errors="ignore")
+        except Exception as exc:
+            logger.debug("YouTube fetch failed for %s: %s", vid, exc)
+            return ""
+
+        m = re.search(r"ytInitialPlayerResponse\s*=\s*\{", page_html)
+        if not m:
+            return _extract_readable_html(page_html, max_chars=1600)
+        try:
+            player, _ = json.JSONDecoder().raw_decode(page_html, m.end() - 1)
+        except Exception:
+            return _extract_readable_html(page_html, max_chars=1600)
+
+        vd = player.get("videoDetails") or {}
+        title = str(vd.get("title") or "").strip()
+        author = str(vd.get("author") or "").strip()
+        short_desc = str(vd.get("shortDescription") or "").strip()[:500]
+        length_sec = int(vd.get("lengthSeconds") or 0)
+
+        tracks = (
+            (player.get("captions") or {})
+            .get("playerCaptionsTracklistRenderer", {})
+            .get("captionTracks")
+            or []
+        )
+        chosen_url = ""
+        for pref in ("ru", "en"):
+            for tr in tracks:
+                lang = str(tr.get("languageCode") or "").lower()
+                if lang.startswith(pref) and tr.get("baseUrl"):
+                    chosen_url = str(tr["baseUrl"])
+                    break
+            if chosen_url:
+                break
+        if not chosen_url and tracks and tracks[0].get("baseUrl"):
+            chosen_url = str(tracks[0]["baseUrl"])
+
+        transcript = ""
+        if chosen_url and chosen_url.startswith(("https://", "http://")):
+            loop = asyncio.get_running_loop()
+            is_safe_cap = await loop.run_in_executor(None, _is_public_http_url, chosen_url)
+            if not is_safe_cap:
+                chosen_url = ""
+        if chosen_url:
+            try:
+                session = await self._get_session()
+                async with session.get(
+                    chosen_url,
+                    timeout=aiohttp.ClientTimeout(total=5.0),
+                ) as tr_resp:
+                    if tr_resp.status < 400:
+                        xml_body = await tr_resp.text(errors="ignore")
+                        root = ET.fromstring(xml_body)
+                        lines = [
+                            html.unescape(re.sub(r"\s+", " ", (el.text or ""))).strip()
+                            for el in root.findall(".//text")
+                            if (el.text or "").strip()
+                        ]
+                        transcript = " ".join(lines)[:3200]
+            except Exception as exc:
+                logger.debug("YouTube caption fetch skipped for %s: %s", vid, exc)
+
+        parts: list[str] = []
+        if title:
+            dur = f" ({length_sec // 60}:{length_sec % 60:02d})" if length_sec > 0 else ""
+            parts.append(f"YouTube: {title}{dur}")
+        if author:
+            parts.append(f"Канал: {author}")
+        if short_desc:
+            parts.append(f"Описание: {short_desc}")
+        if transcript:
+            parts.append(f"Субтитры/транскрипт:\n{transcript}")
+        return "\n".join(parts)[:3800]
+
     async def fetch_url_preview(self, raw_text: str) -> str:
-        """Safely fetch and extract readable text from the first public HTTP(S) URL."""
+        """Safely fetch and extract readable text from the first public HTTP(S) URL (including YouTube)."""
         url = _extract_first_url(raw_text)
         if not url:
             return ""
+        if _extract_youtube_video_id(url):
+            yt_ctx = await self.fetch_youtube_context(url)
+            if yt_ctx:
+                return yt_ctx
         target_url = _rewrite_tg_post_url(url)
         loop = asyncio.get_running_loop()
         is_safe = await loop.run_in_executor(None, _is_public_http_url, target_url)
@@ -3345,6 +3641,7 @@ class TribunalBrain:
         active_nickname: str = "",
         followup_events: Optional[list[str]] = None,
         url_context: str = "",
+        web_context: str = "",
         on_stream_chunk: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
@@ -3440,8 +3737,8 @@ class TribunalBrain:
         )
         tone_hint = _detect_user_tone(user_text, author_quotes)
         len_hint = (
-            "Объём ответа: разбери содержимое ссылки/поста подробно и по делу (можно 4–7 предложений)."
-            if url_context and len(url_context) >= 400
+            "Объём ответа: разбери содержимое ссылки/поста/поиска подробно и по делу (можно 4–7 предложений)."
+            if (url_context and len(url_context) >= 400) or web_context
             else _choose_reply_length_hint(user_text)
         )
         time_ctx = _current_time_context()
@@ -3458,6 +3755,7 @@ class TribunalBrain:
             f"{mem_block}"
             f"{thread_block}"
             f"{('Содержимое открытой ссылки из сообщения:\n' + url_context + '\n\n') if url_context else ''}"
+            f"{('Актуальные результаты веб-поиска (используй как факты!):\n' + web_context + '\n\n') if web_context else ''}"
             f"{rag_block}"
             f"Реальные сообщения/цитаты ИМЕННО {author_name} (принадлежат только ему):\n{quotes_block}\n\n"
             f"Общий контекст чата (смотри на авторов перед двоеточием!):\n{chat_block}"
@@ -3789,12 +4087,15 @@ class TribunalBrain:
         system_prompt = (
             "Ты — модуль долгосрочной памяти чат-бота. "
             "Обнови краткое фактическое досье участника и его связи с другими людьми в чате по новым сообщениям (учитывай пометки [в ответ ...]).\n"
-            "1) facts: реальные устойчивые факты, увлечения, игры/работу, привычки, локальные мемы (4–7 коротких пунктов через '• ', до 550 символов).\n"
+            "1) facts: реальные устойчивые факты, увлечения, игры/работу, привычки, локальные мемы (4–7 коротких пунктов через '• ', до 550 символов). "
+            "Если факт временный (болезнь, поездка, экзамен, дедлайн), добавляй пометку даты [на ДД.ММ].\n"
             "2) relations: 1–3 коротких пункта, с кем этот участник чаще всего общается, кентуется, спорит или кого подкалывает (если явно видно из переписки, иначе пустая строка).\n"
             "Не выдумывай ничего от себя.\n"
             'Верни строго JSON: {"facts": "• ...", "relations": "• ..."}'
         )
+        now_date = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
         user_prompt = (
+            f"Текущая дата: {now_date}\n"
             f"Участник: {author_name}\n\n"
             f"Текущее досье:\n{prev_block}\n\n"
             f"Текущие связи:\n{prev_rel}\n\n"
@@ -4365,3 +4666,150 @@ class TribunalBrain:
     ) -> str:
         s, _ = await self.summarize_rolling_and_glossary(existing_summary, "", recent_messages)
         return s
+
+    async def web_search(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
+        """Run a live DuckDuckGo HTML search and return [{title, url, snippet}]."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        search_url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
+        try:
+            session = await self._get_session()
+            async with session.get(
+                search_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                },
+                timeout=aiohttp.ClientTimeout(total=6.0, connect=3.0),
+            ) as resp:
+                if resp.status >= 400:
+                    return []
+                raw_html = await resp.text(errors="ignore")
+                return _parse_ddg_html_results(raw_html, max_results=max_results)
+        except Exception as exc:
+            logger.debug("Web search skipped for %r: %s", q, exc)
+            return []
+
+    @staticmethod
+    def format_web_search_context(results: list[dict[str, str]]) -> str:
+        """Format web search results into a compact prompt block."""
+        lines: list[str] = []
+        for idx, item in enumerate(results[:5], 1):
+            t = item.get("title", "").strip()
+            u = item.get("url", "").strip()
+            s = item.get("snippet", "").strip()
+            lines.append(f"{idx}. {t} ({u})\n   {s}")
+        return "\n".join(lines)[:2000]
+
+    async def answer_with_web_search(self, query: str, author_name: str = "") -> str:
+        """Search the web and produce a concise grounded answer with sources."""
+        q = (query or "").strip()
+        if not q:
+            return "Напиши запрос после команды, например: `/найди курс биткоина`."
+        results = await self.web_search(q, max_results=5)
+        if not results:
+            return "Не удалось получить результаты из поиска — попробуй переформулировать запрос чуть позже."
+        ctx = self.format_web_search_context(results)
+        now_date = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M MSK")
+        sys_p = (
+            "Ты — точный ассистент с живым веб-поиском. "
+            "Ответь на запрос пользователя строго по найденным результатам поиска (без выдумок и воды): "
+            "дай чёткий ответ с фактами/цифрами/датами и в конце добавь 1–3 самые релевантные ссылки.\n"
+            'Верни строго JSON: {"answer": "..."}'
+        )
+        usr_p = (
+            f"Дата: {now_date}\n"
+            f"Пользователь: {author_name or 'Участник'}\n"
+            f"Запрос: {q}\n\n"
+            f"Результаты поиска:\n{ctx}"
+        )
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.25, heavy=True)
+            ans = _sanitize_llm_reply(_as_text(data.get("answer")))
+            if ans:
+                return ans
+        except Exception as exc:
+            logger.warning("Web search answer fallback used: %s", exc)
+        return "🔎 Вот что нашлось:\n" + "\n".join(
+            f"• {r['title']} — {r['url']}" for r in results[:3]
+        )
+
+    async def summarize_document_content(
+        self, doc_text: str, filename: str, question: str = ""
+    ) -> str:
+        """Summarize or answer questions about an uploaded document or transcript."""
+        txt = (doc_text or "").strip()
+        if not txt:
+            return "Не удалось извлечь текст из файла (возможно, это скан или неподдерживаемый формат)."
+        q = (question or "").strip() or "Сделай структурированную выжимку: главные тезисы, ключевые цифры/условия и общий вывод."
+        sys_p = (
+            "Ты — точный аналитик документов. Разбери содержимое файла по фактам без воды и стёба: "
+            "дай чёткий структурированный ответ (4–8 буллитов или конкретный ответ на вопрос пользователя).\n"
+            'Верни строго JSON: {"summary": "..."}'
+        )
+        usr_p = f"Файл: {filename}\nЗапрос: {q}\n\nТекст:\n{txt[:9000]}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.25, heavy=True)
+            out = _sanitize_llm_reply(_as_text(data.get("summary")))
+            if out:
+                return out
+        except Exception as exc:
+            logger.warning("Document summary fallback used: %s", exc)
+        return f"📄 Фрагмент из {filename}:\n{txt[:700]}"
+
+    async def consolidate_memory_with_ttl(
+        self, author_name: str, existing_facts: str, current_date_str: str = ""
+    ) -> str:
+        """Deduplicate user memory facts and expire stale temporary events (TTL)."""
+        raw = (existing_facts or "").strip()
+        if len(raw) < 120:
+            return raw
+        today = current_date_str or datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
+        sys_p = (
+            "Ты — модуль очистки и консолидации долгосрочной памяти чат-бота.\n"
+            "Тебе даны текущие факты об участнике и сегодняшняя дата.\n"
+            "1) Объедини дубликаты и пересекающиеся пункты.\n"
+            "2) Удали явно устаревшие временные состояния и прошедшие события "
+            "(например, «завтра экзамен», «на этой неделе болеет», пометки с прошедшими датами), "
+            "сохранив устойчивые долгосрочные факты (работа, интересы, город, привычки, локальные мемы).\n"
+            "3) Оставь 3–6 лаконичных пунктов в формате '• ...' (строго до 550 символов).\n"
+            'Верни строго JSON: {"facts": "• ..."}'
+        )
+        usr_p = f"Сегодня: {today}\nУчастник: {author_name}\n\nТекущие факты:\n{raw}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.2)
+            cleaned = _as_text(data.get("facts"))
+            if cleaned:
+                return cleaned[:650]
+        except Exception as exc:
+            logger.warning("TTL memory consolidation skipped for %s: %s", author_name, exc)
+        return raw
+
+    async def generate_clean_digest(self, messages: list[dict[str, str]]) -> str:
+        """Generate a clean, structured, no-roast catchup digest of missed chat messages."""
+        if not messages:
+            return "За выбранный период сообщений нет — ты ничего не пропустил."
+        chat_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {self._clean_nick_text(m['text'])[:220]}"
+            for m in messages[-250:]
+            if (m.get("text") or "").strip()
+        )
+        sys_p = (
+            "Ты — точный ассистент-секретарь Telegram-чата. Пользователь просит чистый дайджест пропущенного без стёба, мата и воды.\n"
+            "Разбери переписку и верни структурированную выжимку по блокам (если какого-то блока в чате не было — просто пропусти его):\n"
+            "📌 Главные темы (3–5 буллитов: кто что обсуждал и к чему пришли)\n"
+            "🤝 Решения и договорённости (время, планы, задачи)\n"
+            "🔗 Важные ссылки и материалы (если кидали)\n"
+            "❓ Открытые вопросы / кто кого звал\n"
+            'Верни строго JSON: {"digest": "..."}'
+        )
+        usr_p = f"Последние сообщения чата ({len(messages)} шт.):\n{chat_block[:12000]}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.3, heavy=True)
+            out = _sanitize_llm_reply(_as_text(data.get("digest")))
+            if out:
+                return out
+        except Exception as exc:
+            logger.warning("Clean digest fallback used: %s", exc)
+        return "Не удалось собрать дайджест — попробуй чуть позже."
