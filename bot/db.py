@@ -128,6 +128,19 @@ class Database:
                 PRIMARY KEY (chat_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS user_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                event_text TEXT NOT NULL,
+                due_at REAL NOT NULL,
+                asked INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_user_events_due
+                ON user_events (chat_id, user_id, asked, due_at);
+
             CREATE TABLE IF NOT EXISTS cases (
                 case_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -2033,6 +2046,72 @@ class Database:
         await self.conn.commit()
 
     # --- Long-term user memory ---
+
+    async def get_user_active_nickname(self, chat_id: int, user_id: int) -> str:
+        """Return active shame title or stored nickname for a user in chat."""
+        custom = (await self.get_kv(f"nick:{chat_id}:{user_id}")) or ""
+        if custom:
+            return custom
+        cur = await self.conn.execute(
+            "SELECT title, title_until FROM users WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return ""
+        title = str(row["title"] or "").strip()
+        until = float(row["title_until"] or 0.0)
+        if title and (until <= 0.0 or until > time.time()):
+            return title
+        return ""
+
+    async def set_user_nickname(self, chat_id: int, user_id: int, nickname: str) -> None:
+        await self.set_kv(f"nick:{chat_id}:{user_id}", (nickname or "").strip()[:48])
+
+    async def save_user_event(
+        self, chat_id: int, user_id: int, event_text: str, due_at: float
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO user_events (chat_id, user_id, event_text, due_at, asked, created_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            """,
+            (chat_id, user_id, (event_text or "")[:240], float(due_at), time.time()),
+        )
+        await self.conn.commit()
+
+    async def pop_due_user_events(
+        self,
+        chat_id: int,
+        user_id: int,
+        now_ts: Optional[float] = None,
+        limit: int = 2,
+    ) -> list[str]:
+        """Return due follow-up events for a user and mark them asked."""
+        ts = time.time() if now_ts is None else float(now_ts)
+        min_due = ts - 7 * 86400
+        cur = await self.conn.execute(
+            """
+            SELECT id, event_text
+            FROM user_events
+            WHERE chat_id = ? AND user_id = ? AND asked = 0
+              AND due_at <= ? AND due_at >= ?
+            ORDER BY due_at ASC
+            LIMIT ?
+            """,
+            (chat_id, user_id, ts, min_due, limit),
+        )
+        rows = await cur.fetchall()
+        if not rows:
+            return []
+        ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        await self.conn.execute(
+            f"UPDATE user_events SET asked = 1 WHERE id IN ({placeholders})",
+            ids,
+        )
+        await self.conn.commit()
+        return [str(r["event_text"]) for r in rows]
 
     async def get_user_relations(self, chat_id: int, user_id: int) -> str:
         cur = await self.conn.execute(
