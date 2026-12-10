@@ -96,15 +96,15 @@ flowchart LR
 ## 🎬 Video Downloader & URL Reader
 
 ```mermaid
-flowchart LR
-    LNK["Link in Chat"] -->|"TikTok / Reels / Shorts / X"| DEL["Delete Original Link Message"]
-    DEL --> YT["yt-dlp (MP4, up to 48 MB)"]
+flowchart TD
+    LNK["Link in Chat"] -->|"TikTok, Reels, Shorts, X"| DEL["Delete Original Link Message"]
+    DEL --> YT["yt-dlp (MP4 up to 48 MB)"]
     YT --> VID["Send Video to Chat with Author Caption"]
 
     LNK -->|"/ссылка (url or reply)"| SSRF["Public IP Check (Anti-SSRF)"]
-    SSRF --> FET["fetch_url_preview (Article or t.me?embed=1)"]
-    FET --> SUM["summarize_url_content (temp 0.45)"]
-    SUM --> SPL["Split by Paragraphs → Smooth Multi-Part Reveal"]
+    SSRF --> FET["Extract Article or t.me Post Text"]
+    FET --> SUM["LLM Summary (temp 0.45)"]
+    SUM --> SPL["Smooth Multi-Part Reveal"]
 ```
 
 ---
@@ -114,14 +114,14 @@ flowchart LR
 ### ⚖️ Trials, Punishments & Dossiers
 
 ```mermaid
-flowchart LR
+flowchart TD
     CMD["/суд (reply)"] --> CHK{"Active trial?"}
     CHK -->|"Yes"| LOCK["Duplicate Lock (/стопсуд)"]
-    CHK -->|"No"| LLM["analyze_court_case (temp 0.45)"]
+    CHK -->|"No"| LLM["LLM Case Analysis (temp 0.45)"]
     LLM --> MUG["Pillow: Mugshot with Avatar"]
-    MUG --> DEF["Defense (25s) → Jury Vote (45s)"]
+    MUG --> DEF["Defense (25s) and Jury Vote (45s)"]
     DEF --> V1["Wiretap / Parrot Curse"]
-    DEF --> V2["Shame Tag → Auto-Restore Timer"]
+    DEF --> V2["Shame Tag with Auto-Restore"]
     DEF --> V3["Acquit / Bribe Roulette"]
 ```
 
@@ -137,12 +137,15 @@ flowchart LR
 ### 🔥 Content, Roasts, Games & Media
 
 ```mermaid
-flowchart LR
-    TRIG["Command / Reply"] --> TXT["Text & Context → LLM + Pillow Cards"]
-    TRIG --> IMG["Photo / GIF / Sticker → Vision (/рожа, /разбор, mention)"]
-    TRIG --> AUD["Voice / Video Note → Groq Whisper (/расшифруй, mention)"]
-    TRIG --> WEB["Factual Claim → Gemini Search (/фактчек)"]
-    TXT --> OUT["Quote Cards / Newspaper / Passport / Skit / Duel"]
+flowchart TD
+    TRIG["Command or Reply"] --> TXT["Text and Context"]
+    TRIG --> IMG["Photo, GIF or Sticker"]
+    TRIG --> AUD["Voice or Video Note"]
+    TRIG --> WEB["Factual Claim"]
+    TXT --> OUT["Quote Cards, Newspaper, Passport, Skit, Duel"]
+    IMG --> VIS["Vision (/рожа, /разбор, mention)"]
+    AUD --> WH["Groq Whisper (/расшифруй, mention)"]
+    WEB --> FC["Gemini Search (/фактчек)"]
 ```
 
 | Command | Aliases | Description |
