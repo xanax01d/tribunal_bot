@@ -41,13 +41,12 @@
 <summary><b>Deep-dive into AI mechanisms</b></summary>
 
 - **Multi-provider orchestration**: `OpenRouter` (`meta/muse-ember-1.1:free` default) → `Gemini` (rotating key pool) → `Groq` (`openai/gpt-oss-120b`).
-- **Hedged Parallel Fallback**: if primary OpenRouter takes longer than `3.5s`, a parallel request is fired to fast Groq — first valid JSON wins.
-- **Error-aware routing**: instant provider switch on `429` quota errors, direct jump to Groq (`json_object`) on malformed JSON, and fast retry on `5xx`/timeouts.
-- **Task-based routing (`heavy` vs `chatter`)**: analytical tasks (`/суд`, `/разборка`, `/неделя`, `/чтобыло`, `/ссылка`, summaries) use `temperature=0.45` and stronger models; casual chat uses lively `0.75`.
-- **Local Semantic + Keyword RAG**: `gemini-embedding-001` vectors (`256` floats stored in SQLite `BLOB`), background backfill worker, automatic orphan pruning, and strict `chat_id` + `user_id` isolation.
-- **Event & Adaptive Memory**: instant background `user_memory` updates on key life events, `user_events` follow-up reminders (*"so how did the interview go?"*), memory consolidation/deduplication, active nicknames, and `Europe/Moscow` time-of-day context.
-- **Style & Refinement**: tone adaptation per user, dynamic reply length, two-pass self-critique for `/суд` and `/разборка`, and smooth word-by-word progressive reveal in Telegram.
-- **Safety & Hygiene**: prompt-injection filter, anti-ChatGPT/coding/homework guard, no 18+/RP/romance rule, hallucinated `@mention` guard, `finish_reason == length` continuation/trimming, output sanitizer, live emoji reactions, and persisted SQLite telemetry.
+- **Hedged Parallel Fallback & Circuit Breaker**: if primary OpenRouter takes longer than `3.5s`, a parallel request is fired to fast Groq — first valid JSON wins; models hitting `429` enter automatic cooldown (`15–60 min`) persisted across restarts.
+- **2-Step ReAct Tool-Use & Live Grounding**: when context lacks facts, the LLM autonomously invokes internal tools (`search_chat`, `search_user`, `get_dossier`, `web_search`), live DuckDuckGo search, YouTube caption extraction, and PDF/DOCX/code parsing (with TTL cache).
+- **Complexity Routing & Hidden CoT**: complex queries, code, and URLs route to `heavy` models with a hidden Chain-of-Thought (`"thought"`) field and dynamic context budgeting.
+- **Thread Disentanglement & RAG v2**: reply/timing-based conversation thread disentanglement; hybrid RAG (`gemini-embedding-001`) with `±1` dialog window, `time-decay`, lexical boost, `coreference` tagging, and indexing of recognized images/stickers/voice notes.
+- **2-Tier Long-Term Memory**: hot profile (`user_memory`) + deep semantic fact archive (`user_fact_archive`), slot conflict resolution, TTL consolidation (`user_memory`, `user_relations`, `chat_glossary`), `/запомни` & `/забудь`, and `user_events` follow-ups.
+- **Hygiene & Quota Guard**: bigram anti-cliche retry, fallback-stub filtering, Telegram `<pre><code>` HTML rendering, hallucinated `@mention` guard, background Quota Guard, and nightly `.db.gz` backups + leaver reconciliation.
 
 </details>
 
@@ -114,6 +113,11 @@
 | `/совет_ии` | `/ai_council`, `/консилиум_ии` | Queries OpenRouter + Gemini + Groq in parallel and synthesizes verdict + clash |
 | `/сценка` | `/пьеса`, `/skit` | 5–6 line comedic parody play based on recent chat & user memories |
 | `/переведи` | `/translate`, `/tr` | Adaptive slang/idiom translator for foreign posts and meme images |
+| `/найди` | `/гугл`, `/web`, `/websearch` | Live web search with grounded LLM answer and source links |
+| `/документ` | `/doc`, `/pdf`, `/yt`, `/youtube` | Breakdown of PDF, DOCX, TXT, code files, and YouTube transcripts |
+| `/чтопропустил` | `/пропустил`, `/дайджест`, `/digest` | Clean structured catchup digest of missed messages (no roast) |
+| `/запомни`, `/забудь` | `/remember`, `/forget` | Manual add/remove of facts in 2-tier long-term memory |
+| `/выписка` | `/ledger`, `/транзакции` | Recent 15 point transactions from `economy_log` |
 | `/помирить` | `/мир`, `/peace` | Peace treaty with 3 comedic terms and inline sign/reject buttons |
 | `/шип` | `/ship` | Marriage certificate for two chat members (including marrying the bot) |
 | `/пиздеж` | `/перевод`, `/bs` | BS-translator into plain human speech |
@@ -153,6 +157,7 @@
 | `/совместимость`, `/конституция`, `/доверие` | Pair compatibility (%), 6 unwritten chat laws & user trust score |
 | `/модель`, `/сброскд` | Live primary LLM switching and cooldown reset without SSH |
 | `/статус`, `/статус тест` | Compact dashboard: uptime, DB, LLM quality, RAG index, active models, and live ping |
+| `/health` | `/диагностика`, `/diag` — DB, RAG, uptime, and per-model stats/cooldowns diagnostics |
 
 ---
 
@@ -161,19 +166,20 @@
 ```text
 tribunal_bot/
 ├── bot/
-│   ├── main.py              # Entrypoint, routers, background workers (tags, DB pruning, RAG backfill)
+│   ├── main.py              # Entrypoint, routers, background workers (tags, RAG, TTL memory, backups/leavers)
 │   ├── config.py            # .env configuration loader
-│   ├── db.py                # SQLite (aiosqlite): messages, trials, economy, RAG vectors, memory, events
-│   ├── llm.py               # LLM orchestrator (OpenRouter / Gemini / Groq), Vision, Whisper, RAG, URL reader
+│   ├── db.py                # SQLite (aiosqlite): messages, trials, persistent economy, RAG, deep memory, backups
+│   ├── llm.py               # LLM orchestrator (ReAct, CoT, OpenRouter/Gemini/Groq), Vision, Whisper, Web/YT/Doc
 │   ├── images.py            # Pillow card & sticker generators
 │   ├── middleware.py        # Command cooldowns & anti-spam
 │   └── handlers/
+│       ├── assistant.py     # /найди, /документ, /yt, /чтопропустил, /health, /запомни, /забудь
 │       ├── court.py         # /суд, /стопсуд, defense, jury voting, verdicts
-│       ├── chaos.py         # Economy, /магазин, /общак, PvP commands, /таймаут, /доброта
+│       ├── chaos.py         # Economy (DB perks, daily cap, /выписка), /магазин, /общак, PvP
 │       ├── games.py         # /дилемма, /барабан, /дебаты & group games
 │       ├── council.py       # /совет & /репорт in admin DMs
 │       ├── fun.py           # /переведи, /помирить, /класс, /трейлер, /совместимость, /конституция, /доверие
-│       └── roast.py         # Chatter, coalescing, Vision/Whisper, /ссылка, /tt, /чтобыло, /совет_ии, /сценка
+│       └── roast.py         # Chatter (ReAct, CoT, media RAG), Vision/Whisper, /ссылка, /tt, /чтобыло, admin
 ├── tests/
 │   └── test_core.py         # Unit tests for DB, cards, RAG, sanitizers, streaming, URL/video
 ├── .env.example
