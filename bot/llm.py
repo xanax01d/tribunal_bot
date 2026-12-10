@@ -857,6 +857,8 @@ class TribunalBrain:
         self._stats_flush_task: Optional[asyncio.Task[None]] = None
         self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         self._session: Optional[aiohttp.ClientSession] = None
+        self._url_cache: dict[str, tuple[float, str]] = {}
+        self._web_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -2116,13 +2118,18 @@ class TribunalBrain:
         return "\n".join(parts)[:3800]
 
     async def fetch_url_preview(self, raw_text: str) -> str:
-        """Safely fetch and extract readable text from the first public HTTP(S) URL (including YouTube)."""
+        """Safely fetch and extract readable text from the first public HTTP(S) URL (with 10m TTL cache)."""
         url = _extract_first_url(raw_text)
         if not url:
             return ""
+        now = time.monotonic()
+        cached = self._url_cache.get(url)
+        if cached and (now - cached[0]) < 600.0:
+            return cached[1]
         if _extract_youtube_video_id(url):
             yt_ctx = await self.fetch_youtube_context(url)
             if yt_ctx:
+                self._url_cache[url] = (now, yt_ctx)
                 return yt_ctx
         target_url = _rewrite_tg_post_url(url)
         loop = asyncio.get_running_loop()
@@ -2144,7 +2151,10 @@ class TribunalBrain:
                     return ""
                 raw_bytes = await resp.content.read(200_000)
                 raw_text_body = raw_bytes.decode("utf-8", errors="ignore")
-                return _extract_readable_html(raw_text_body, max_chars=1800)
+                extracted = _extract_readable_html(raw_text_body, max_chars=2400)
+                if extracted:
+                    self._url_cache[url] = (now, extracted)
+                return extracted
         except Exception as exc:
             logger.debug("URL preview skipped for %s: %s", target_url, exc)
             return ""
@@ -3635,6 +3645,21 @@ class TribunalBrain:
             "кто именно должен был заказать пиццу. Победила лень."
         )
 
+    @staticmethod
+    def _is_complex_query(user_text: str, url_context: str = "", web_context: str = "") -> bool:
+        if web_context or (url_context and len(url_context) >= 500):
+            return True
+        txt = (user_text or "").strip()
+        if len(txt) >= 220 or "```" in txt:
+            return True
+        return bool(
+            re.search(
+                r"\b(?:traceback|exception|error|docker|nginx|systemd|python|sql|async|код|ошибк|почему\s+не\s+работает)\b",
+                txt,
+                flags=re.I,
+            )
+        )
+
     async def reply_in_chat(
         self,
         author_name: str,
@@ -3660,10 +3685,16 @@ class TribunalBrain:
         on_stream_chunk: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
+        # Dynamic context budget: shrink recent chatter when grounded with URL/web/RAG
+        has_grounding = bool(url_context or web_context)
+        ctx_limit = 12 if has_grounding else (18 if rag_snippets else 25)
+        ctx_slice = context_messages[-ctx_limit:]
         chat_block = "\n".join(
-            f"{m['username']}: {m['text']}" for m in context_messages[-25:]
+            f"{m['username']}: {m['text']}" for m in ctx_slice
         ) or "В чате пока тишина."
-        quotes_block = "\n".join(f'- "{q}"' for q in author_quotes[:6]) or "Нет архивных цитат."
+        chat_texts_set = {(m.get("text") or "").strip() for m in ctx_slice}
+        dedup_quotes = [q for q in author_quotes if q.strip() not in chat_texts_set][:6]
+        quotes_block = "\n".join(f'- "{q}"' for q in dedup_quotes) or "Нет архивных цитат."
         reply_ctx = (
             f"Твоё предыдущее сообщение (в нём ты мог обращаться к ДРУГОМУ участнику — НЕ переноси имя из этого текста на {author_name}!): \"{replied_bot_text[:300]}\"\n"
             if replied_bot_text
@@ -3726,11 +3757,13 @@ class TribunalBrain:
             if anti_echo_items
             else ""
         )
-        rag_lines = [
-            f"- {s['username']}: {s['text'][:320]}"
-            for s in (rag_snippets or [])[:4]
-            if s.get("text")
-        ]
+        rag_lines: list[str] = []
+        for s in (rag_snippets or [])[:4]:
+            raw_t = (s.get("text") or "").strip()
+            if not raw_t or raw_t in chat_texts_set:
+                continue
+            win = (s.get("window") or "").strip()
+            rag_lines.append(f"- {win[:480]}" if win else f"- {s['username']}: {raw_t[:320]}")
         rag_block = (
             f"Найденные по теме прошлые сообщения ИМЕННО {author_name} (принадлежат только ему):\n"
             + "\n".join(rag_lines)
@@ -3775,9 +3808,12 @@ class TribunalBrain:
             f"Реальные сообщения/цитаты ИМЕННО {author_name} (принадлежат только ему):\n{quotes_block}\n\n"
             f"Общий контекст чата (смотри на авторов перед двоеточием!):\n{chat_block}"
         )
+        ctx_authors = " ".join(m.get("username", "") for m in ctx_slice[-12:])
+        preserve_pool = f"{author_name} {quoted_author} {ctx_authors}"
+        is_heavy = self._is_complex_query(user_text, url_context, web_context)
         try:
-            data = await self._ask_json(system_prompt, user_prompt)
-            r = _sanitize_llm_reply(_as_text(data.get("reply")), preserve_text=f"{author_name} {quoted_author}")
+            data = await self._ask_json(system_prompt, user_prompt, heavy=is_heavy)
+            r = _sanitize_llm_reply(_as_text(data.get("reply")), preserve_text=preserve_pool)
             if r:
                 if _looks_truncated(r):
                     self._truncations += 1
@@ -3786,9 +3822,9 @@ class TribunalBrain:
                             'Аккуратно закончи оборванную фразу 1 коротким завершающим куском без повтора начала. Верни строго JSON: {"tail": "..."}',
                             f"Оборванный текст: {r}",
                         )
-                        tail = _sanitize_llm_reply(_as_text(cont_data.get("tail")), preserve_text=f"{author_name} {quoted_author}").lstrip()
+                        tail = _sanitize_llm_reply(_as_text(cont_data.get("tail")), preserve_text=preserve_pool).lstrip()
                         if tail:
-                            r = _sanitize_llm_reply(f"{r} {tail}", preserve_text=f"{author_name} {quoted_author}")
+                            r = _sanitize_llm_reply(f"{r} {tail}", preserve_text=preserve_pool)
                     except Exception:
                         pass
                 cleaned = _trim_to_complete_sentence(r)
@@ -4683,10 +4719,15 @@ class TribunalBrain:
         return s
 
     async def web_search(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
-        """Run a live DuckDuckGo HTML search and return [{title, url, snippet}]."""
+        """Run a live DuckDuckGo HTML search with 5m TTL cache and return [{title, url, snippet}]."""
         q = (query or "").strip()
         if not q:
             return []
+        cache_key = f"{q.lower()}:{max_results}"
+        now = time.monotonic()
+        cached = self._web_cache.get(cache_key)
+        if cached and (now - cached[0]) < 300.0:
+            return cached[1]
         search_url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
         try:
             session = await self._get_session()
@@ -4701,7 +4742,10 @@ class TribunalBrain:
                 if resp.status >= 400:
                     return []
                 raw_html = await resp.text(errors="ignore")
-                return _parse_ddg_html_results(raw_html, max_results=max_results)
+                parsed = _parse_ddg_html_results(raw_html, max_results=max_results)
+                if parsed:
+                    self._web_cache[cache_key] = (now, parsed)
+                return parsed
         except Exception as exc:
             logger.debug("Web search skipped for %r: %s", q, exc)
             return []

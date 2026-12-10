@@ -6,6 +6,7 @@ import datetime
 from array import array
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -511,8 +512,10 @@ class Database:
         scan_limit: int = 1000,
         min_sim: float = 0.42,
         user_id: Optional[int] = None,
+        query_text: str = "",
+        include_window: int = 0,
     ) -> list[dict[str, str]]:
-        """Cosine-similarity search over embedded messages, optionally scoped to user_id."""
+        """Cosine-similarity search with lexical rerank, time-decay, and optional +-N context window."""
         if not query_vec:
             return []
         q_norm = math.sqrt(sum(x * x for x in query_vec))
@@ -521,7 +524,7 @@ class Database:
         if user_id is not None:
             cur = await self.conn.execute(
                 """
-                SELECT m.username, m.text, e.vec
+                SELECT m.id AS msg_id, m.username, m.text, e.vec, e.created_at
                 FROM message_embeddings e
                 JOIN messages m ON m.id = e.msg_id
                 WHERE e.chat_id = ? AND m.user_id = ?
@@ -533,7 +536,7 @@ class Database:
         else:
             cur = await self.conn.execute(
                 """
-                SELECT m.username, m.text, e.vec
+                SELECT m.id AS msg_id, m.username, m.text, e.vec, e.created_at
                 FROM message_embeddings e
                 JOIN messages m ON m.id = e.msg_id
                 WHERE e.chat_id = ?
@@ -545,7 +548,12 @@ class Database:
         rows = await cur.fetchall()
         excluded = exclude_texts or set()
         q_len = len(query_vec)
-        scored: list[tuple[float, dict[str, str]]] = []
+        q_tokens = {
+            tok
+            for tok in re.findall(r"[a-zа-яё0-9_]{4,}", (query_text or "").lower())
+        }
+        now_ts = time.time()
+        scored: list[tuple[float, int, str, str]] = []
         for r in rows:
             txt = str(r["text"] or "").strip()
             if len(txt) < 10 or txt in excluded:
@@ -562,10 +570,47 @@ class Database:
                 continue
             dot = sum(a * b for a, b in zip(query_vec, vec))
             sim = dot / (q_norm * v_norm)
-            if sim >= min_sim:
-                scored.append((sim, {"username": str(r["username"] or "Аноним"), "text": txt}))
+            if sim < min_sim:
+                continue
+            created_at = float(r["created_at"] or 0.0)
+            age_days = max(0.0, (now_ts - created_at) / 86400.0) if created_at > 0 else 30.0
+            recency = 1.0 / (1.0 + age_days / 30.0)
+            lex_boost = 0.0
+            if q_tokens:
+                txt_low = txt.lower()
+                hits = sum(1 for tok in q_tokens if tok in txt_low)
+                lex_boost = min(0.18, hits * 0.06)
+            final_score = sim * (0.82 + 0.18 * recency) + lex_boost
+            scored.append((final_score, int(r["msg_id"]), str(r["username"] or "Аноним"), txt))
+
         scored.sort(key=lambda it: it[0], reverse=True)
-        return [it[1] for it in scored[:limit]]
+        top_hits = scored[:limit]
+        if include_window <= 0 or not top_hits:
+            return [{"username": it[2], "text": it[3]} for it in top_hits]
+
+        results: list[dict[str, str]] = []
+        for _, msg_id, uname, txt in top_hits:
+            w_cur = await self.conn.execute(
+                """
+                SELECT m.id, m.username, m.text, u.username AS u_username, u.full_name AS u_full_name, m.user_id
+                FROM messages m
+                LEFT JOIN users u ON m.chat_id = u.chat_id AND m.user_id = u.user_id
+                WHERE m.chat_id = ? AND m.id BETWEEN ? AND ?
+                ORDER BY m.id ASC
+                """,
+                (chat_id, msg_id - include_window, msg_id + include_window),
+            )
+            w_rows = await w_cur.fetchall()
+            if len(w_rows) > 1:
+                ctx_lines = [
+                    f"{self._format_ctx_author(wr)}: {str(wr['text'] or '').strip()[:160]}"
+                    for wr in w_rows
+                    if (wr["text"] or "").strip()
+                ]
+                results.append({"username": uname, "text": txt, "window": " | ".join(ctx_lines)})
+            else:
+                results.append({"username": uname, "text": txt})
+        return results
 
     USER_NAME_ALIASES: dict[int, str] = {8536515385: "Хесоям"}
 

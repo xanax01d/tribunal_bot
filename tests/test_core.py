@@ -727,3 +727,37 @@ def test_llm_circuit_breaker_and_restore() -> None:
         }
     })
     assert brain2._is_cooled_down("google/gemma-4-31b-it:free") is True
+
+
+@pytest.mark.asyncio
+async def test_rag_window_rerank_and_smart_routing(tmp_path) -> None:
+    assert TribunalBrain._is_complex_query("почему не работает docker nginx?", "", "") is True
+    assert TribunalBrain._is_complex_query("лол кек", "", "") is False
+    assert TribunalBrain._is_complex_query("ок", "x" * 600, "") is True
+
+    db = Database(str(tmp_path / "test_rag_win.db"))
+    await db.connect()
+    try:
+        await db.upsert_user(1, 10, "sanya", "Саня")
+        await db.upsert_user(1, 20, "dima", "Дима")
+        m1 = await db.save_message(1, 20, "dima", "Дима", "Саня, как починить docker?")
+        m2 = await db.save_message(1, 10, "sanya", "Саня", "Нужно перезапустить docker compose на сервере")
+        m3 = await db.save_message(1, 20, "dima", "Дима", "О, спасибо, сработало!")
+        assert m1 < m2 < m3
+        await db.save_message_embedding(m2, 1, [1.0, 0.0, 0.0])
+
+        hits = await db.search_semantic_archive(
+            1,
+            [1.0, 0.0, 0.0],
+            limit=2,
+            min_sim=0.3,
+            user_id=10,
+            query_text="docker compose",
+            include_window=1,
+        )
+        assert len(hits) == 1
+        assert "window" in hits[0]
+        assert "починить docker" in hits[0]["window"]
+        assert "сработало" in hits[0]["window"]
+    finally:
+        await db.close()

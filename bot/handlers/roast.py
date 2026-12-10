@@ -50,7 +50,13 @@ from bot.images import (
     generate_weekly_poster,
     quote_image_to_sticker_png,
 )
-from bot.llm import FALLBACK_TITLES, TribunalBrain, _should_use_web_search, mock_parrot_text
+from bot.llm import (
+    FALLBACK_TITLES,
+    TribunalBrain,
+    _should_use_web_search,
+    extract_text_from_document,
+    mock_parrot_text,
+)
 
 router = Router(name="roast")
 _POINTS_LAST_EARNED: dict[tuple[int, int], float] = {}
@@ -4470,7 +4476,13 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
             repeat_note = _detect_semantic_repeat(chat_id, q_vec, time.time())
             if q_vec:
                 for hit in await batch.db.search_semantic_archive(
-                    chat_id, q_vec, exclude_texts=exclude_set, limit=4, user_id=last_item.user_id
+                    chat_id,
+                    q_vec,
+                    exclude_texts=exclude_set,
+                    limit=4,
+                    user_id=last_item.user_id,
+                    query_text=prompt_text,
+                    include_window=1,
                 ):
                     if hit["text"] not in seen_rag:
                         seen_rag.add(hit["text"])
@@ -4505,6 +4517,37 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
 
         async with _typing_loop(batch.bot, chat_id):
             r_msg_obj = last_item.message.reply_to_message
+            # 1) Capture vision media from current message/album items AND/OR replied message
+            seen_vis_ids: set[str] = set()
+            own_vis_descs: list[str] = []
+            for it in batch.items:
+                vt = _extract_vision_target(it.message)
+                if vt is None:
+                    continue
+                v_obj, v_mime, v_label = vt
+                fid = str(getattr(v_obj, "file_unique_id", "") or getattr(v_obj, "file_id", ""))
+                if fid and fid in seen_vis_ids:
+                    continue
+                if fid:
+                    seen_vis_ids.add(fid)
+                if len(own_vis_descs) >= 2:
+                    continue
+                try:
+                    buf = io.BytesIO()
+                    await batch.bot.download(v_obj, destination=buf)
+                    ib = buf.getvalue()
+                    if ib and v_mime.startswith("video/"):
+                        ib = await _extract_frame_via_ffmpeg(ib)
+                        v_mime = "image/jpeg"
+                    if ib:
+                        desc = await batch.brain.describe_image_brief(ib, mime_type=v_mime)
+                        if desc:
+                            own_vis_descs.append(f"[Прикреплённое изображение ({v_label}): {desc}]")
+                except Exception as exc:
+                    logger.debug("Own media vision skipped: %s", exc)
+            if own_vis_descs:
+                prompt_text = f"{prompt_text}\n" + "\n".join(own_vis_descs)
+
             vis_target = _extract_vision_target(r_msg_obj)
             if vis_target is not None:
                 vis_obj, vis_mime, vis_label = vis_target
@@ -4529,9 +4572,16 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                                 quoted_author = _display_name(ru.username, ru.full_name)
                 except Exception as exc:
                     logger.debug("Chat media vision skipped: %s", exc)
-            elif r_msg_obj and (r_msg_obj.voice or r_msg_obj.video_note):
+
+            # 2) Capture voice/video_note from own message or replied message
+            voice_src = (
+                last_item.message
+                if (last_item.message.voice or last_item.message.video_note)
+                else (r_msg_obj if r_msg_obj and (r_msg_obj.voice or r_msg_obj.video_note) else None)
+            )
+            if voice_src is not None:
                 try:
-                    media_obj = r_msg_obj.voice or r_msg_obj.video_note
+                    media_obj = voice_src.voice or voice_src.video_note
                     dur = int(getattr(media_obj, "duration", 0) or 0)
                     fsize = int(getattr(media_obj, "file_size", 0) or 0)
                     if dur <= 180 and fsize <= 6 * 1024 * 1024:
@@ -4539,24 +4589,43 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                         await batch.bot.download(media_obj, destination=vbuf)
                         vbytes = vbuf.getvalue()
                         if vbytes:
-                            fname = "voice.ogg" if r_msg_obj.voice else "video.mp4"
+                            fname = "voice.ogg" if voice_src.voice else "video.mp4"
                             transcript = await batch.brain.transcribe_audio_groq(vbytes, filename=fname)
                             if transcript:
-                                quoted_text = f"[Расшифровка голосового/кружка: {transcript[:800]}]"
-                                if not quoted_author and r_msg_obj.from_user:
-                                    ru = r_msg_obj.from_user
-                                    quoted_author = _display_name(ru.username, ru.full_name)
+                                if voice_src is last_item.message:
+                                    prompt_text = f"{prompt_text}\n[Расшифровка голосового: {transcript[:800]}]".strip()
+                                else:
+                                    quoted_text = f"[Расшифровка голосового/кружка: {transcript[:800]}]"
+                                    if not quoted_author and r_msg_obj and r_msg_obj.from_user:
+                                        ru = r_msg_obj.from_user
+                                        quoted_author = _display_name(ru.username, ru.full_name)
                 except Exception as exc:
                     logger.debug("Chat voice transcription skipped: %s", exc)
 
             url_context = ""
+            # 3) Capture document from own message or replied message
+            doc_obj = last_item.message.document or (r_msg_obj.document if r_msg_obj else None)
+            if doc_obj and int(doc_obj.file_size or 0) <= 2 * 1024 * 1024:
+                try:
+                    dbuf = io.BytesIO()
+                    await batch.bot.download(doc_obj, destination=dbuf)
+                    doc_txt = await asyncio.to_thread(
+                        extract_text_from_document,
+                        dbuf.getvalue(),
+                        doc_obj.file_name or "file.txt",
+                        3500,
+                    )
+                    if doc_txt:
+                        url_context = f"[Файл {doc_obj.file_name or 'document'}]:\n{doc_txt[:2400]}"
+                except Exception as exc:
+                    logger.debug("Chat document extraction skipped: %s", exc)
             web_context = ""
             url_probe = f"{prompt_text}\n{quoted_text}"
-            if "http://" in url_probe.lower() or "https://" in url_probe.lower():
+            if not url_context and ("http://" in url_probe.lower() or "https://" in url_probe.lower()):
                 try:
                     url_context = await batch.brain.fetch_url_preview(url_probe)
                 except Exception:
-                    url_context = ""
+                    pass
             if not url_context and _should_use_web_search(prompt_text):
                 try:
                     web_res = await batch.brain.web_search(prompt_text, max_results=5)
