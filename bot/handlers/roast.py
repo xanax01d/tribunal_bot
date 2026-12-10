@@ -2494,21 +2494,24 @@ async def _confiscate_leaver_points(
     if not isinstance(uid, int):
         return
     prof = await db.get_user_profile(chat_id, uid)
-    if not prof or prof.points <= 0:
-        return
-
-    amount = prof.points
-    await db.adjust_points(chat_id, uid, -amount)
-    treasury = await db.adjust_treasury(chat_id, amount)
-    name = _display_name(getattr(user, "username", None), getattr(user, "full_name", None))
-    await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            f"🚪 <b>{html.escape(name)} свалил из чата!</b>\n"
-            f"💸 Все его баллы (<b>{amount} б.</b>) конфискованы в /общак (казна: <b>{treasury} б.</b>)."
-        ),
-        parse_mode="HTML",
-    )
+    amount = prof.points if prof and prof.points > 0 else 0
+    if amount > 0:
+        await db.adjust_points(chat_id, uid, -amount)
+        treasury = await db.adjust_treasury(chat_id, amount)
+        name = _display_name(getattr(user, "username", None), getattr(user, "full_name", None))
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"🚪 <b>{html.escape(name)} свалил из чата!</b>\n"
+                    f"💸 Все его баллы (<b>{amount} б.</b>) конфискованы в /общак (казна: <b>{treasury} б.</b>)."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    if prof is not None:
+        await db.remove_chat_user(chat_id, uid)
 
 
 @router.message(F.left_chat_member)

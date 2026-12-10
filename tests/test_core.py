@@ -680,5 +680,12 @@ async def test_economy_perks_and_daily_chat_cap(tmp_path) -> None:
         assert await db.get_perk_remaining(1, 10, "vote_x3") == 1
         assert await db.consume_perk(1, 10, "rob_trap") is True
         assert await db.get_perk_remaining(1, 10, "rob_trap") == 0
+
+        await db.set_user_memory(1, 10, "• Тестовый факт")
+        await db.save_message(1, 10, "sanya", "Саня", "Привет всем в этом чате")
+        await db.remove_chat_user(1, 10)
+        assert await db.get_user_profile(1, 10) is None
+        assert await db.get_user_memory(1, 10) == ""
+        assert await db.get_user_context(1, 10) == []
     finally:
         await db.close()
