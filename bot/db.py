@@ -141,6 +141,23 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_user_events_due
                 ON user_events (chat_id, user_id, asked, due_at);
 
+            CREATE TABLE IF NOT EXISTS user_perks (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                perk_type TEXT NOT NULL,
+                charges INTEGER NOT NULL DEFAULT 1,
+                expires_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id, perk_type)
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_chat_earnings (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                day_key TEXT NOT NULL,
+                earned_pts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS cases (
                 case_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -1025,6 +1042,224 @@ class Database:
         )
         row = await cursor.fetchone()
         return int(row["points"]) if row else 0
+
+    @staticmethod
+    def _today_msk_key() -> str:
+        from datetime import datetime, timedelta, timezone
+        return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%d")
+
+    async def get_daily_chat_earned(self, chat_id: int, user_id: int) -> int:
+        day_key = self._today_msk_key()
+        cur = await self.conn.execute(
+            "SELECT day_key, earned_pts FROM daily_chat_earnings WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        if not row or str(row["day_key"]) != day_key:
+            return 0
+        return int(row["earned_pts"] or 0)
+
+    async def try_award_chat_points(
+        self, chat_id: int, user_id: int, raw_points: int, daily_cap: int = 120
+    ) -> int:
+        """Award chat activity points up to daily_cap; returns actually awarded points."""
+        if raw_points <= 0 or daily_cap <= 0:
+            return 0
+        day_key = self._today_msk_key()
+        cur = await self.conn.execute(
+            "SELECT day_key, earned_pts FROM daily_chat_earnings WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        already = int(row["earned_pts"] or 0) if (row and str(row["day_key"]) == day_key) else 0
+        room = max(0, daily_cap - already)
+        granted = min(raw_points, room)
+        if granted <= 0:
+            return 0
+        new_total = already + granted
+        await self.conn.execute(
+            """
+            INSERT INTO daily_chat_earnings (chat_id, user_id, day_key, earned_pts)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                day_key = excluded.day_key,
+                earned_pts = excluded.earned_pts
+            """,
+            (chat_id, user_id, day_key, new_total),
+        )
+        await self.conn.execute(
+            "UPDATE users SET points = MAX(0, points + ?) WHERE chat_id = ? AND user_id = ?",
+            (granted, chat_id, user_id),
+        )
+        await self.conn.commit()
+        return granted
+
+    async def grant_perk(
+        self,
+        chat_id: int,
+        user_id: int,
+        perk_type: str,
+        *,
+        minutes: int = 0,
+        charges: int = 0,
+    ) -> int:
+        """Grant a timed perk (minutes > 0) or charge-based perk (charges > 0) in SQLite."""
+        now = time.time()
+        cur = await self.conn.execute(
+            "SELECT charges, expires_at FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+            (chat_id, user_id, perk_type),
+        )
+        row = await cur.fetchone()
+        if minutes > 0:
+            base = max(now, float(row["expires_at"])) if row else now
+            new_exp = base + minutes * 60
+            await self.conn.execute(
+                """
+                INSERT INTO user_perks (chat_id, user_id, perk_type, charges, expires_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(chat_id, user_id, perk_type) DO UPDATE SET
+                    expires_at = excluded.expires_at
+                """,
+                (chat_id, user_id, perk_type, new_exp),
+            )
+            await self.conn.commit()
+            return int(max(1, new_exp - now))
+        add_c = max(1, charges)
+        new_c = (int(row["charges"]) if row else 0) + add_c
+        await self.conn.execute(
+            """
+            INSERT INTO user_perks (chat_id, user_id, perk_type, charges, expires_at)
+            VALUES (?, ?, ?, ?, 0)
+            ON CONFLICT(chat_id, user_id, perk_type) DO UPDATE SET
+                charges = excluded.charges,
+                expires_at = 0
+            """,
+            (chat_id, user_id, perk_type, new_c),
+        )
+        await self.conn.commit()
+        return new_c
+
+    async def get_perk_remaining(
+        self, chat_id: int, user_id: int, perk_type: str
+    ) -> int:
+        """Return remaining seconds (timed) or charges (charge-based), pruning expired rows."""
+        cur = await self.conn.execute(
+            "SELECT charges, expires_at FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+            (chat_id, user_id, perk_type),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return 0
+        exp = float(row["expires_at"] or 0)
+        if exp > 0:
+            rem = int(exp - time.time())
+            if rem <= 0:
+                await self.conn.execute(
+                    "DELETE FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+                    (chat_id, user_id, perk_type),
+                )
+                await self.conn.commit()
+                return 0
+            return rem
+        return max(0, int(row["charges"] or 0))
+
+    async def consume_perk(
+        self, chat_id: int, user_id: int, perk_type: str
+    ) -> bool:
+        """Consume 1 charge or remove an active timed perk; returns True if consumed."""
+        cur = await self.conn.execute(
+            "SELECT charges, expires_at FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+            (chat_id, user_id, perk_type),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return False
+        exp = float(row["expires_at"] or 0)
+        if exp > 0:
+            if exp <= time.time():
+                await self.conn.execute(
+                    "DELETE FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+                    (chat_id, user_id, perk_type),
+                )
+                await self.conn.commit()
+                return False
+            await self.conn.execute(
+                "DELETE FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+                (chat_id, user_id, perk_type),
+            )
+            await self.conn.commit()
+            return True
+        ch = int(row["charges"] or 0)
+        if ch <= 0:
+            await self.conn.execute(
+                "DELETE FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+                (chat_id, user_id, perk_type),
+            )
+            await self.conn.commit()
+            return False
+        if ch > 1:
+            await self.conn.execute(
+                "UPDATE user_perks SET charges = ? WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+                (ch - 1, chat_id, user_id, perk_type),
+            )
+        else:
+            await self.conn.execute(
+                "DELETE FROM user_perks WHERE chat_id = ? AND user_id = ? AND perk_type = ?",
+                (chat_id, user_id, perk_type),
+            )
+        await self.conn.commit()
+        return True
+
+    async def list_active_perks(self, chat_id: int, user_id: int) -> dict[str, int]:
+        """Return {perk_type: remaining_seconds_or_charges} for user."""
+        now = time.time()
+        await self.conn.execute(
+            "DELETE FROM user_perks WHERE chat_id = ? AND user_id = ? AND expires_at > 0 AND expires_at <= ?",
+            (chat_id, user_id, now),
+        )
+        await self.conn.commit()
+        cur = await self.conn.execute(
+            "SELECT perk_type, charges, expires_at FROM user_perks WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        rows = await cur.fetchall()
+        out: dict[str, int] = {}
+        for r in rows:
+            exp = float(r["expires_at"] or 0)
+            val = int(max(1, exp - now)) if exp > 0 else int(r["charges"] or 0)
+            if val > 0:
+                out[str(r["perk_type"])] = val
+        return out
+
+    async def list_chat_perk_holders(
+        self, chat_id: int, perk_types: tuple[str, ...], exclude_user_id: int = 0
+    ) -> list[tuple[int, str, int]]:
+        """Return [(user_id, perk_type, val)] for active perks in chat."""
+        if not perk_types:
+            return []
+        now = time.time()
+        await self.conn.execute(
+            "DELETE FROM user_perks WHERE chat_id = ? AND expires_at > 0 AND expires_at <= ?",
+            (chat_id, now),
+        )
+        await self.conn.commit()
+        placeholders = ",".join("?" for _ in perk_types)
+        cur = await self.conn.execute(
+            f"""
+            SELECT user_id, perk_type, charges, expires_at
+            FROM user_perks
+            WHERE chat_id = ? AND user_id != ? AND perk_type IN ({placeholders})
+            """,
+            (chat_id, exclude_user_id, *perk_types),
+        )
+        rows = await cur.fetchall()
+        res: list[tuple[int, str, int]] = []
+        for r in rows:
+            exp = float(r["expires_at"] or 0)
+            val = int(max(1, exp - now)) if exp > 0 else int(r["charges"] or 0)
+            if val > 0:
+                res.append((int(r["user_id"]), str(r["perk_type"]), val))
+        return res
 
     async def create_case(
         self,
