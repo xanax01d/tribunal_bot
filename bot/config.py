@@ -19,7 +19,7 @@ class Settings:
     groq_model: str
     db_path: str
     openrouter_api_key: str = ""
-    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
+    openrouter_model: str = "meta/muse-ember-1.1:free"
     defense_duration_sec: int = 25
     vote_duration_sec: int = 45
     wiretap_minutes: int = 3
@@ -78,5 +78,5 @@ def load_settings() -> Settings:
         groq_model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip(),
         db_path=os.getenv("DB_PATH", "tribunal.db").strip(),
         openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
-        openrouter_model=os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free").strip(),
+        openrouter_model=os.getenv("OPENROUTER_MODEL", "meta/muse-ember-1.1:free").strip(),
     )
