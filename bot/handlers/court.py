@@ -404,7 +404,7 @@ async def _finalize_case_inner(
         dbl_note = " <b>(⚖️ ДВОЙНОЙ ПРИГОВОР ×2!)</b>" if is_double else ""
 
         if winner == "acquit":
-            await db.adjust_points(case.chat_id, case.defendant_id, 15)
+            await db.adjust_points(case.chat_id, case.defendant_id, 15, reason="Суд: оправдание")
             verdict_text = (
                 f"🕊 <b>ОПРАВДАН!</b> Присяжные пожалели {html.escape(case.defendant_name)} "
                 f"и отпустили с миром (+15 баллов компенсации)."
@@ -414,7 +414,7 @@ async def _finalize_case_inner(
             await db.set_curse(case.chat_id, case.defendant_id, "wiretap", mins)
             await db.add_conviction(case.chat_id, case.defendant_id, case.article)
             if is_double:
-                await db.adjust_points(case.chat_id, case.defendant_id, -10)
+                await db.adjust_points(case.chat_id, case.defendant_id, -10, reason="Суд: двойной приговор")
                 await db.adjust_treasury(case.chat_id, 10)
             verdict_text = (
                 f"🤡 <b>ВИНОВЕН!</b> {html.escape(case.defendant_name)} отправляется "
@@ -426,7 +426,7 @@ async def _finalize_case_inner(
             await db.set_curse(case.chat_id, case.defendant_id, "parrot", mins)
             await db.add_conviction(case.chat_id, case.defendant_id, case.article)
             if is_double:
-                await db.adjust_points(case.chat_id, case.defendant_id, -10)
+                await db.adjust_points(case.chat_id, case.defendant_id, -10, reason="Суд: двойной приговор")
                 await db.adjust_treasury(case.chat_id, 10)
             verdict_text = (
                 f"🦜 <b>ВИНОВЕН!</b> {html.escape(case.defendant_name)} получает "
@@ -436,7 +436,7 @@ async def _finalize_case_inner(
             mins = max(1, int(round(settings.title_minutes * mult * recidivist_mult)))
             await db.add_conviction(case.chat_id, case.defendant_id, case.article)
             if is_double:
-                await db.adjust_points(case.chat_id, case.defendant_id, -10)
+                await db.adjust_points(case.chat_id, case.defendant_id, -10, reason="Суд: двойной приговор")
                 await db.adjust_treasury(case.chat_id, 10)
             role_note = await _apply_chat_title(
                 bot, db, case.chat_id, case.defendant_id, shame_title, mins
@@ -734,7 +734,7 @@ async def cb_jury_vote(
             callback.from_user.username or "",
             callback.from_user.full_name,
         )
-        await db.adjust_points(case.chat_id, callback.from_user.id, 5)
+        await db.adjust_points(case.chat_id, callback.from_user.id, 5, reason="Суд: голос присяжного")
         if await db.consume_perk(case.chat_id, callback.from_user.id, "vote_x3"):
             await db.add_vote_boost(case_id, choice, weight=2)
             boosted_x3 = True

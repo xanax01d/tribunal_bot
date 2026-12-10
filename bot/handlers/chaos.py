@@ -378,8 +378,8 @@ async def cmd_rob(message: Message, bot: Bot, db: Database) -> None:
         robber_prof = await db.get_user_profile(chat_id, robber.id)
         penalty = min(robber_prof.points if robber_prof else 0, 25)
         if penalty > 0:
-            await db.adjust_points(chat_id, robber.id, -penalty)
-            await db.adjust_points(chat_id, target_id, penalty)
+            await db.adjust_points(chat_id, robber.id, -penalty, reason="Капкан при ограблении")
+            await db.adjust_points(chat_id, target_id, penalty, reason="Капкан: штраф вора")
         await message.reply(
             f"🪤 <b>КАПКАН СРАБОТАЛ!</b> {html.escape(robber_name)} полез в карман к {html.escape(target_name)} "
             f"и влетел на <b>-{penalty} б.</b> в пользу жертвы!",
@@ -390,8 +390,8 @@ async def cmd_rob(message: Message, bot: Bot, db: Database) -> None:
         robber_prof = await db.get_user_profile(chat_id, robber.id)
         backfire = min(robber_prof.points if robber_prof else 0, random.randint(15, 25))
         if backfire > 0:
-            await db.adjust_points(chat_id, robber.id, -backfire)
-            await db.adjust_points(chat_id, target_id, backfire)
+            await db.adjust_points(chat_id, robber.id, -backfire, reason="Реверс при ограблении")
+            await db.adjust_points(chat_id, target_id, backfire, reason="Реверс: откуп вора")
         await message.reply(
             f"🃏 <b>UNO REVERSE!</b> {html.escape(target_name)} выложил Карту Реверса — "
             f"{html.escape(robber_name)} сам обосрался на налёте и отдал жертве <b>{backfire} б.</b>!",
@@ -401,8 +401,8 @@ async def cmd_rob(message: Message, bot: Bot, db: Database) -> None:
 
     if random.random() < 0.45:
         stolen = min(target_prof.points, random.randint(15, 25))
-        await db.adjust_points(chat_id, target_id, -stolen)
-        await db.adjust_points(chat_id, robber.id, stolen)
+        await db.adjust_points(chat_id, target_id, -stolen, reason=f"Ограбил {robber_name}")
+        await db.adjust_points(chat_id, robber.id, stolen, reason=f"Ограбление {target_name}")
         bounty_note = ""
         bounty = await db.claim_bounty(chat_id, target_id, robber.id)
         if bounty:
@@ -604,19 +604,19 @@ async def cmd_roulette(message: Message, db: Database) -> None:
     roll = random.random()
     if roll < 0.04:
         win = stake * 3
-        bal = await db.adjust_points(chat_id, user.id, win)
+        bal = await db.adjust_points(chat_id, user.id, win, reason="Рулетка: джекпот ×4")
         await message.reply(
             f"🤑 <b>ДЖЕКПОТ ×4!!</b> {html.escape(name)} сорвал куш: <b>+{win} б.</b> (баланс: {bal} б.)!",
             parse_mode="HTML",
         )
     elif roll < 0.44:
-        bal = await db.adjust_points(chat_id, user.id, stake)
+        bal = await db.adjust_points(chat_id, user.id, stake, reason="Рулетка: победа ×2")
         await message.reply(
             f"🎰 <b>ЗАНОС ×2!</b> {html.escape(name)} выиграл <b>+{stake} б.</b> (баланс: {bal} б.).",
             parse_mode="HTML",
         )
     else:
-        bal = await db.adjust_points(chat_id, user.id, -stake)
+        bal = await db.adjust_points(chat_id, user.id, -stake, reason="Рулетка: проигрыш")
         await db.adjust_treasury(chat_id, stake)
         await message.reply(
             f"💸 <b>ПРОЁБАНО!</b> {html.escape(name)} спустил <b>{stake} б.</b> в казино (всё ушло в /общак, баланс: {bal} б.)!",
@@ -1042,8 +1042,8 @@ async def cmd_transfer(message: Message, bot: Bot, db: Database) -> None:
     is_vip = await db.get_perk_remaining(chat_id, sender.id, "vip_status") > 0
     fee = 0 if (is_vip or amount < 20) else max(1, amount // 20)
     received = amount - fee
-    s_bal = await db.adjust_points(chat_id, sender.id, -amount)
-    t_bal = await db.adjust_points(chat_id, target_id, received)
+    s_bal = await db.adjust_points(chat_id, sender.id, -amount, reason=f"Перевод → {target_name}")
+    t_bal = await db.adjust_points(chat_id, target_id, received, reason=f"Перевод ← {sender_name}")
     if fee > 0:
         await db.adjust_treasury(chat_id, fee)
     fee_note = f" (комиссия {fee} б. → /общак)" if fee > 0 else (" (👑 VIP 0%)" if is_vip else "")
@@ -2057,14 +2057,14 @@ async def cmd_hack(message: Message, bot: Bot, db: Database) -> None:
         return
 
     _HACK_LAST[h_key] = now
-    await db.adjust_points(chat_id, hacker.id, -HACK_COST)
+    await db.adjust_points(chat_id, hacker.id, -HACK_COST, reason="Взлом: софт")
 
     if await db.consume_perk(chat_id, t_id, "rob_trap"):
         h_after = await db.get_user_profile(chat_id, hacker.id)
         penalty = min(h_after.points if h_after else 0, 25)
         if penalty > 0:
-            await db.adjust_points(chat_id, hacker.id, -penalty)
-            await db.adjust_points(chat_id, t_id, penalty)
+            await db.adjust_points(chat_id, hacker.id, -penalty, reason="Капкан при взломе")
+            await db.adjust_points(chat_id, t_id, penalty, reason="Капкан: штраф хакера")
         await message.reply(
             f"🪤 <b>КАПКАН НА ВЗЛОМ!</b> {html.escape(h_name)} полез в базу {html.escape(t_name)} "
             f"и подорвался на <b>-{penalty} б.</b> в пользу цели!",
@@ -2076,8 +2076,8 @@ async def cmd_hack(message: Message, bot: Bot, db: Database) -> None:
         t_prof = await db.get_user_profile(chat_id, t_id)
         steal = min(t_prof.points if t_prof else 0, random.randint(30, 50))
         if steal > 0:
-            await db.adjust_points(chat_id, t_id, -steal)
-            await db.adjust_points(chat_id, hacker.id, steal)
+            await db.adjust_points(chat_id, t_id, -steal, reason=f"Взломал {h_name}")
+            await db.adjust_points(chat_id, hacker.id, steal, reason=f"Взлом {t_name}")
         quotes = await db.get_user_old_quotes(chat_id, t_id, limit=1)
         leak = f"«{html.escape(quotes[0])}»" if quotes else "<i>[архив пуст, но он явно что-то скрывает]</i>"
         await message.reply(
@@ -2357,7 +2357,7 @@ async def cmd_tax(message: Message, bot: Bot, db: Database) -> None:
 
     tax_rate = 25 if t_pts >= 1000 else 20
     tax = max(10, (t_pts * tax_rate) // 100)
-    new_bal = await db.adjust_points(chat_id, t_id, -tax)
+    new_bal = await db.adjust_points(chat_id, t_id, -tax, reason=f"Налог ФНС ({tax_rate}%)")
     recipients = [p for p in poorest if p[0] != t_id]
     if not recipients:
         t_bal = await db.adjust_treasury(chat_id, tax)
@@ -3027,6 +3027,36 @@ async def cmd_balance(message: Message, db: Database) -> None:
     )
 
 
+@router.message(Command("выписка", "ledger", "транзакции", "история_балла"))
+async def cmd_economy_ledger(message: Message, db: Database) -> None:
+    if not message.from_user:
+        return
+    chat_id = message.chat.id
+    user = message.from_user
+    await db.upsert_user(chat_id, user.id, user.username or "", user.full_name)
+    rows = await db.get_economy_log(chat_id, user.id, limit=15)
+    if not rows:
+        await message.reply("🧾 Выписка пока пуста — операций с баллами ещё не было.")
+        return
+    from datetime import datetime, timedelta, timezone
+
+    lines: list[str] = []
+    for r in rows:
+        dt = datetime.fromtimestamp(float(r["created_at"]), tz=timezone.utc) + timedelta(hours=3)
+        d = int(r["delta"])
+        sign = f"+{d}" if d > 0 else str(d)
+        icon = "🟢" if d > 0 else "🔴"
+        lines.append(
+            f"{icon} <code>{dt.strftime('%d.%m %H:%M')}</code> | <b>{sign} б.</b> "
+            f"→ {r['balance_after']} | {html.escape(str(r['reason']))}"
+        )
+    name = _display_name(user.username, user.full_name)
+    await message.reply(
+        f"🧾 <b>ВЫПИСКА ПО СЧЁТУ: {html.escape(name)}</b>\n\n" + "\n".join(lines),
+        parse_mode="HTML",
+    )
+
+
 @router.callback_query(F.data.startswith("daily:claim:"))
 async def cb_daily_claim(callback: CallbackQuery, db: Database) -> None:
     if not callback.data or not callback.from_user or not callback.message:
@@ -3413,7 +3443,7 @@ async def _finalize_raid_after_delay(bot: Bot, db: Database, raid_id: int) -> No
             actual_taken = share * len(members)
             left_treasury = await db.adjust_treasury(chat_id, -actual_taken)
             for uid in members:
-                await db.adjust_points(chat_id, uid, share)
+                await db.adjust_points(chat_id, uid, share, reason="Рейд: доля общака")
             text = (
                 f"💰 <b>ОБЩАК ВЗЯТ!</b>\n"
                 f"Банда ({names}) вынесла <b>{actual_taken} б.</b> — по <b>+{share} б.</b> каждому!\n"

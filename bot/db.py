@@ -158,6 +158,19 @@ class Database:
                 PRIMARY KEY (chat_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS economy_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                delta INTEGER NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                balance_after INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_econ_log_user
+                ON economy_log (chat_id, user_id, created_at DESC);
+
             CREATE TABLE IF NOT EXISTS cases (
                 case_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -1026,7 +1039,9 @@ class Database:
         )
         await self.conn.commit()
 
-    async def adjust_points(self, chat_id: int, user_id: int, delta: int) -> int:
+    async def adjust_points(
+        self, chat_id: int, user_id: int, delta: int, reason: str = ""
+    ) -> int:
         await self.conn.execute(
             """
             UPDATE users
@@ -1035,13 +1050,23 @@ class Database:
             """,
             (delta, chat_id, user_id),
         )
-        await self.conn.commit()
         cursor = await self.conn.execute(
             "SELECT points FROM users WHERE chat_id = ? AND user_id = ?",
             (chat_id, user_id),
         )
         row = await cursor.fetchone()
-        return int(row["points"]) if row else 0
+        new_bal = int(row["points"]) if row else 0
+        if delta != 0 and row is not None:
+            lbl = (reason or ("Начисление" if delta > 0 else "Списание")).strip()[:80]
+            await self.conn.execute(
+                """
+                INSERT INTO economy_log (chat_id, user_id, delta, reason, balance_after, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, user_id, delta, lbl, new_bal, time.time()),
+            )
+        await self.conn.commit()
+        return new_bal
 
     @staticmethod
     def _today_msk_key() -> str:
@@ -1721,6 +1746,13 @@ class Database:
             WHERE chat_id = ? AND user_id = ?
             """,
             (new_balance, now_ts, streak, chat_id, user_id),
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO economy_log (chat_id, user_id, delta, reason, balance_after, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, user_id, reward, f"Ежедневный бонус (стрик {streak}д)", new_balance, now_ts),
         )
         await self.conn.commit()
         return True, 0, reward, streak, new_balance, poverty_bonus
@@ -3360,6 +3392,7 @@ class Database:
             "messages",
             "user_perks",
             "daily_chat_earnings",
+            "economy_log",
             "user_memory",
             "user_relations",
             "user_events",
@@ -3410,3 +3443,79 @@ class Database:
             "emb_total": emb_total,
             "db_size_bytes": db_size,
         }
+
+    async def get_economy_log(
+        self, chat_id: int, user_id: int, limit: int = 15
+    ) -> list[dict[str, object]]:
+        """Return recent point transactions for a user in chat."""
+        cur = await self.conn.execute(
+            """
+            SELECT delta, reason, balance_after, created_at
+            FROM economy_log
+            WHERE chat_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (chat_id, user_id, max(1, min(30, limit))),
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "delta": int(r["delta"]),
+                "reason": str(r["reason"] or ""),
+                "balance_after": int(r["balance_after"]),
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    async def create_gzip_backup(self, backup_dir: str = "backups", keep: int = 7) -> str:
+        """Create a safe online SQLite backup compressed with gzip and rotate old files."""
+        import asyncio
+        import glob
+        import gzip
+        import os
+        import shutil
+        import sqlite3
+        from datetime import datetime, timedelta, timezone
+
+        if not self.path or self.path == ":memory:":
+            return ""
+
+        def _do_backup() -> str:
+            os.makedirs(backup_dir, exist_ok=True)
+            ts = (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y%m%d_%H%M%S")
+            tmp_db = os.path.join(backup_dir, f"tribunal_{ts}.db")
+            gz_path = f"{tmp_db}.gz"
+            src = sqlite3.connect(self.path)
+            dst = sqlite3.connect(tmp_db)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            with open(tmp_db, "rb") as f_in, gzip.open(gz_path, "wb", compresslevel=6) as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.remove(tmp_db)
+
+            existing = sorted(glob.glob(os.path.join(backup_dir, "tribunal_*.db.gz")))
+            while len(existing) > max(1, keep):
+                old = existing.pop(0)
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            return gz_path
+
+        return await asyncio.to_thread(_do_backup)
+
+    async def list_all_chat_users(self) -> list[tuple[int, int, str]]:
+        """Return [(chat_id, user_id, display_name)] across all chats for leaver reconciliation."""
+        cur = await self.conn.execute(
+            """
+            SELECT chat_id, user_id, COALESCE(NULLIF(username, ''), NULLIF(full_name, ''), '') AS lbl
+            FROM users
+            """
+        )
+        rows = await cur.fetchall()
+        return [(int(r["chat_id"]), int(r["user_id"]), str(r["lbl"] or r["user_id"])) for r in rows]

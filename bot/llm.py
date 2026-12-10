@@ -885,10 +885,16 @@ class TribunalBrain:
         self._schedule_stats_flush()
 
     def _record_err(self, model_name: str, msg: str) -> None:
-        if any(code in msg for code in ("429", "Too Many", "exceeded your current quota", "RESOURCE_EXHAUSTED")):
+        low = (msg or "").lower()
+        if "per-day" in low or "daily limit" in low:
+            self._model_cooldowns[model_name] = time.monotonic() + 3600.0
+        elif any(
+            code in low
+            for code in ("429", "too many", "exceeded your current quota", "resource_exhausted", "rate limit")
+        ):
             self._model_cooldowns[model_name] = time.monotonic() + 900.0
-        elif not msg.strip() or any(
-            code in msg for code in ("404", "502", "503", "504", "UNAVAILABLE", "Timeout")
+        elif not low.strip() or any(
+            code in low for code in ("404", "502", "503", "504", "unavailable", "timeout")
         ):
             self._model_cooldowns[model_name] = time.monotonic() + 60.0
         st = self.model_stats.setdefault(
@@ -961,6 +967,15 @@ class TribunalBrain:
                         "last_msg": str(v.get("last_msg", ""))[:120],
                         "total_ms": int(v.get("total_ms", 0)),
                     }
+                    # Restore recent 429 circuit-breaker cooldowns across restarts
+                    lerr = float(v.get("last_err", 0.0))
+                    lok = float(v.get("last_ok", 0.0))
+                    lmsg = str(v.get("last_msg", "")).lower()
+                    if lerr > lok and (time.time() - lerr) < 1800 and ("429" in lmsg or "rate limit" in lmsg):
+                        cd_left = 3600.0 if "per-day" in lmsg else 900.0
+                        rem = cd_left - (time.time() - lerr)
+                        if rem > 30:
+                            self._model_cooldowns[k] = time.monotonic() + rem
         self._total_requests = int(payload.get("total_requests", self._total_requests))
         self._fallback_uses = int(payload.get("fallback_uses", self._fallback_uses))
         self._hedged_wins = int(payload.get("hedged_wins", self._hedged_wins))

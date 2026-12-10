@@ -691,5 +691,39 @@ async def test_economy_perks_and_daily_chat_cap(tmp_path) -> None:
         assert await db.get_user_profile(1, 10) is None
         assert await db.get_user_memory(1, 10) == ""
         assert await db.get_user_context(1, 10) == []
+
+        # Economy log & gzip backup
+        await db.adjust_points(1, 20, 50, reason="Тестовая награда")
+        await db.adjust_points(1, 20, -15, reason="Тестовый штраф")
+        ledger = await db.get_economy_log(1, 20, limit=10)
+        assert len(ledger) == 2
+        assert ledger[0]["delta"] == -15 and ledger[0]["reason"] == "Тестовый штраф"
+        assert ledger[1]["delta"] == 50 and ledger[1]["reason"] == "Тестовая награда"
+
+        bdir = str(tmp_path / "backups")
+        gz1 = await db.create_gzip_backup(backup_dir=bdir, keep=2)
+        assert gz1.endswith(".db.gz")
     finally:
         await db.close()
+
+
+def test_llm_circuit_breaker_and_restore() -> None:
+    import time
+    brain = TribunalBrain(api_key="")
+    brain._record_err("nvidia/nemotron-3.5-super-vl:free", "HTTP 429: Rate limit exceeded: free-models-per-day")
+    assert brain._is_cooled_down("nvidia/nemotron-3.5-super-vl:free") is True
+
+    brain2 = TribunalBrain(api_key="")
+    brain2.import_stats({
+        "model_stats": {
+            "google/gemma-4-31b-it:free": {
+                "ok": 0,
+                "err": 5,
+                "last_ok": 0.0,
+                "last_err": time.time() - 60,
+                "last_msg": "HTTP 429: Rate limit exceeded: free-models-per-day",
+                "total_ms": 0,
+            }
+        }
+    })
+    assert brain2._is_cooled_down("google/gemma-4-31b-it:free") is True

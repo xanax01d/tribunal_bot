@@ -96,6 +96,45 @@ async def _memory_consolidation_watcher(db: Database, brain: TribunalBrain) -> N
         await asyncio.sleep(21600)
 
 
+async def _nightly_maintenance_watcher(bot: Bot, db: Database) -> None:
+    """Create compressed DB backups daily and reconcile left/kicked users every 12h."""
+    import time as _time
+
+    await asyncio.sleep(180)
+    last_backup = 0.0
+    while True:
+        try:
+            now = _time.monotonic()
+            if now - last_backup >= 86400 or last_backup == 0.0:
+                gz_path = await db.create_gzip_backup(backup_dir="backups", keep=7)
+                if gz_path:
+                    logging.info("Создан бэкап БД: %s", gz_path)
+                last_backup = now
+
+            removed = 0
+            for cid, uid, _lbl in await db.list_all_chat_users():
+                try:
+                    m = await bot.get_chat_member(cid, uid)
+                    if m.status in ("left", "kicked"):
+                        prof = await db.get_user_profile(cid, uid)
+                        if prof and prof.points > 0:
+                            await db.adjust_treasury(cid, prof.points)
+                        await db.remove_chat_user(cid, uid)
+                        removed += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                await asyncio.sleep(0.15)
+            if removed:
+                logging.info("Авто-сверка ливеров: удалено %d вышедших участников", removed)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logging.warning("Nightly maintenance error: %s", exc)
+        await asyncio.sleep(43200)
+
+
 async def _daily_message_cleanup(db: Database) -> None:
     """Prune messages older than 24h once per day (preserving users, points, and cases)."""
     while True:
@@ -153,6 +192,7 @@ async def main() -> None:
     cleanup_task = asyncio.create_task(_daily_message_cleanup(db))
     backfill_task = asyncio.create_task(_embeddings_backfill_watcher(db, brain))
     mem_ttl_task = asyncio.create_task(_memory_consolidation_watcher(db, brain))
+    maint_task = asyncio.create_task(_nightly_maintenance_watcher(bot, db))
     try:
         await bot.set_my_commands(
             [
@@ -234,6 +274,7 @@ async def main() -> None:
         cleanup_task.cancel()
         backfill_task.cancel()
         mem_ttl_task.cancel()
+        maint_task.cancel()
         await brain.flush_stats()
         await db.close()
         await bot.session.close()
