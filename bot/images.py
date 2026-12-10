@@ -90,6 +90,29 @@ def _wrap_pixels(
     return lines
 
 
+def _fit_wrapped_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: int,
+    max_height: int,
+    start_font_size: int,
+    min_font_size: int = 12,
+    line_gap: int = 6,
+) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, list[str], int]:
+    """Shrink font size until wrapped text fits within max_width x max_height without ellipsis."""
+    for fsize in range(start_font_size, min_font_size - 1, -1):
+        font = _load_font(fsize)
+        lines = _wrap_pixels(draw, text, font, max_width=max_width, max_lines=999)
+        line_h = fsize + line_gap
+        if len(lines) * line_h <= max_height:
+            return font, lines, line_h
+    font = _load_font(min_font_size)
+    line_h = min_font_size + line_gap
+    max_lines = max(1, max_height // line_h)
+    lines = _wrap_pixels(draw, text, font, max_width=max_width, max_lines=max_lines)
+    return font, lines, line_h
+
+
 def _wrap_text(text: str, max_chars: int = 34) -> list[str]:
     words = text.split()
     lines: list[str] = []
@@ -165,16 +188,17 @@ def generate_mugshot(
     # Bottom mugshot placard.
     draw.rectangle([40, 525, 600, 695], fill=(242, 242, 238), outline=(15, 15, 15), width=4)
     title_font = _load_font(30)
-    art_font = _load_font(22)
 
     clean_name = _fit_line(draw, f"ПОДСУДИМЫЙ: {display_name}", title_font, 515)
     draw.text((62, 542), clean_name, fill=(15, 15, 15), font=title_font)
 
-    lines = _wrap_pixels(draw, article.upper(), art_font, max_width=515, max_lines=3)
+    art_font, lines, art_lh = _fit_wrapped_text(
+        draw, article.upper(), max_width=515, max_height=96, start_font_size=22, min_font_size=14, line_gap=6
+    )
     y_text = 592
     for line in lines:
         draw.text((62, y_text), line, fill=(180, 20, 20), font=art_font)
-        y_text += 30
+        y_text += art_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -222,7 +246,6 @@ def generate_quote_card(
     )
 
     header_font = _load_font(20)
-    quote_font = _load_font(28)
     author_font = _load_font(24)
 
     draw.text((305, 48), "ЦИТАТЫ ВЕЛИКИХ ЛЮДЕЙ", fill=(135, 135, 145), font=header_font)
@@ -235,19 +258,21 @@ def generate_quote_card(
             sy = 92 + (255 - st.height) // 2
             canvas.paste(st, (sx, sy), st)
         except Exception:
-            lines = _wrap_pixels(draw, f"«{quote_text.strip()}»", quote_font, max_width=475, max_lines=6)
+            quote_font, lines, q_lh = _fit_wrapped_text(
+                draw, f"«{quote_text.strip()}»", max_width=475, max_height=252, start_font_size=28, min_font_size=14, line_gap=8
+            )
             y = 105
             for line in lines:
                 draw.text((305, y), line, fill=(242, 242, 245), font=quote_font)
-                y += 38
+                y += q_lh
     else:
-        # Wrap quote up to 6 lines by pixel width.
-        lines = _wrap_pixels(draw, f"«{quote_text.strip()}»", quote_font, max_width=475, max_lines=6)
-
+        quote_font, lines, q_lh = _fit_wrapped_text(
+            draw, f"«{quote_text.strip()}»", max_width=475, max_height=252, start_font_size=28, min_font_size=14, line_gap=8
+        )
         y = 105
         for line in lines:
             draw.text((305, y), line, fill=(242, 242, 245), font=quote_font)
-            y += 38
+            y += q_lh
 
     draw.text(
         (305, height - 72),
@@ -279,7 +304,7 @@ def generate_polygraph(display_name: str, lie_percent: int) -> bytes:
     big_font = _load_font(54)
     small_font = _load_font(20)
 
-    draw.text((28, 22), f"ПОЛИГРАФ ЧАТА // {display_name[:26]}", fill=(160, 220, 175), font=header_font)
+    draw.text((28, 22), _fit_line(draw, f"ПОЛИГРАФ ЧАТА // {display_name}", header_font, width - 56), fill=(160, 220, 175), font=header_font)
 
     # Generate ECG waveform with amplitude proportional to lie_percent.
     mid_y = 215
@@ -357,19 +382,22 @@ def generate_psych_note(
     )
 
     draw.text((215, 174), "ДИАГНОЗ:", fill=(180, 25, 25), font=label_font)
-    diag_lines = _wrap_pixels(draw, diagnosis, body_font, max_width=498, max_lines=4)
+    diag_font, diag_lines, diag_lh = _fit_wrapped_text(
+        draw, diagnosis, max_width=498, max_height=92, start_font_size=21, min_font_size=13, line_gap=5
+    )
     y = 202
     for line in diag_lines:
-        draw.text((215, y), line, fill=(20, 20, 25), font=body_font)
-        y += 26
+        draw.text((215, y), line, fill=(20, 20, 25), font=diag_font)
+        y += diag_lh
 
     draw.text((46, 300), "НАЗНАЧЕНИЕ / РЕЦЕПТ:", fill=(35, 65, 130), font=label_font)
-    rec_font = _load_font(20)
-    rec_lines = _wrap_pixels(draw, recipe, rec_font, max_width=666, max_lines=4)
+    rec_font, rec_lines, rec_lh = _fit_wrapped_text(
+        draw, recipe, max_width=666, max_height=98, start_font_size=20, min_font_size=13, line_gap=5
+    )
     y = 330
     for line in rec_lines:
         draw.text((46, y), line, fill=(20, 20, 25), font=rec_font)
-        y += 26
+        y += rec_lh
 
     # Red stamp box at bottom right (below recipe lines).
     stamp_f = _load_font(21)
@@ -425,12 +453,13 @@ def generate_newspaper(
     draw.text((width - 34 - bw, 44), badge_txt, fill=(175, 20, 20), font=badge_font)
 
     # Big headline.
-    head_font = _load_font(30)
-    head_lines = _wrap_pixels(draw, headline.upper(), head_font, max_width=750, max_lines=2)
+    head_font, head_lines, head_lh = _fit_wrapped_text(
+        draw, headline.upper(), max_width=750, max_height=80, start_font_size=30, min_font_size=18, line_gap=6
+    )
     y = 112
     for line in head_lines:
         draw.text((32, y), line, fill=(180, 18, 18), font=head_font)
-        y += 36
+        y += head_lh
 
     # Left column: hero photo + caption.
     ava = _load_avatar_square(hero_avatar_bytes, hero_name, 220, grayscale=True)
@@ -444,23 +473,25 @@ def generate_newspaper(
         font=hero_font,
     )
 
-    # Right column: summary text.
-    body_font = _load_font(21)
-    body_lines = _wrap_pixels(draw, summary.strip(), body_font, max_width=500, max_lines=8)
+    # Right column: summary text (auto-scales so full story fits without cutoff).
+    body_font, body_lines, body_lh = _fit_wrapped_text(
+        draw, summary.strip(), max_width=500, max_height=252, start_font_size=21, min_font_size=13, line_gap=6
+    )
 
     y = 200
     for line in body_lines:
         draw.text((280, y), line, fill=(25, 25, 25), font=body_font)
-        y += 28
+        y += body_lh
 
     # Bottom quote box.
-    draw.rectangle([34, 464, width - 34, 530], fill=(218, 210, 190), outline=(40, 40, 40), width=2)
-    q_font = _load_font(18)
-    q_lines = _wrap_pixels(draw, f"ЦИТАТА ДНЯ: «{quote}»", q_font, max_width=720, max_lines=2)
-    qy = 474
+    draw.rectangle([34, 464, width - 34, 534], fill=(218, 210, 190), outline=(40, 40, 40), width=2)
+    q_font, q_lines, q_lh = _fit_wrapped_text(
+        draw, f"ЦИТАТА ДНЯ: «{quote}»", max_width=720, max_height=58, start_font_size=18, min_font_size=12, line_gap=5
+    )
+    qy = 472
     for ql in q_lines:
         draw.text((46, qy), ql, fill=(20, 20, 20), font=q_font)
-        qy += 24
+        qy += q_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -500,12 +531,13 @@ def generate_marriage_cert(
     draw.text((110, 310), _fit_line(draw, name1, name_font, 230), fill=(35, 20, 25), font=name_font)
     draw.text((width - 280, 310), _fit_line(draw, name2, name_font, 230), fill=(35, 20, 25), font=name_font)
 
-    r_font = _load_font(20)
-    reason_lines = _wrap_pixels(draw, f"Причина союза: {reason}", r_font, max_width=680, max_lines=4)
+    r_font, reason_lines, r_lh = _fit_wrapped_text(
+        draw, f"Причина союза: {reason}", max_width=680, max_height=100, start_font_size=20, min_font_size=13, line_gap=5
+    )
     y = 352
     for line in reason_lines:
         draw.text((60, y), line, fill=(60, 25, 40), font=r_font)
-        y += 26
+        y += r_lh
 
     stamp_f = _load_font(18)
     stamp_t = "СОВЕТ ДА ЛЮБОВЬ"
@@ -550,7 +582,7 @@ def generate_fake_dm_screenshot(
     wrapped: list[tuple[int, list[str], str]] = []
     total_h = 100  # header + top padding
     for idx, (sender, text) in enumerate(messages[:6]):
-        lines = _wrap_pixels(tmp_draw, text.strip(), msg_font, max_width=415, max_lines=4) or ["..."]
+        lines = _wrap_pixels(tmp_draw, text.strip(), msg_font, max_width=415, max_lines=12) or ["..."]
         t_str = f"03:{12 + idx:02d}"
         wrapped.append((sender, lines, t_str))
         total_h += len(lines) * 28 + 38
@@ -663,15 +695,16 @@ def generate_tombstone(
 
     draw.line([(165, 415), (width - 165, 415)], fill=(52, 56, 64), width=3)
 
-    ep_font = _load_font(23)
-    ep_lines = _wrap_pixels(draw, f"«{epitaph}»", ep_font, max_width=380, max_lines=5)
+    ep_font, ep_lines, ep_lh = _fit_wrapped_text(
+        draw, f"«{epitaph}»", max_width=380, max_height=190, start_font_size=23, min_font_size=14, line_gap=7
+    )
 
     y = 442
     for line in ep_lines:
         lb = draw.textbbox((0, 0), line, font=ep_font)
         lw = lb[2] - lb[0]
         draw.text(((width - lw) // 2, y), line, fill=(230, 232, 238), font=ep_font)
-        y += 34
+        y += ep_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -702,36 +735,41 @@ def generate_resume_card(
     draw.rectangle([34, 98, 199, 263], outline=(210, 214, 220), width=3)
 
     draw.text((224, 96), _fit_line(draw, display_name, _load_font(28), 540), fill=(20, 24, 30), font=_load_font(28))
-    sal_f = _load_font(20)
-    sal_lines = _wrap_pixels(draw, f"Желаемая ЗП: {salary}", sal_f, max_width=540, max_lines=2)
+    sal_f, sal_lines, sal_lh = _fit_wrapped_text(
+        draw, f"Желаемая ЗП: {salary}", max_width=540, max_height=52, start_font_size=20, min_font_size=14, line_gap=4
+    )
     ry = 134
     for line in sal_lines:
         draw.text((224, ry), line, fill=(0, 140, 60), font=sal_f)
-        ry += 25
+        ry += sal_lh
 
-    exp_f = _load_font(19)
-    exp_lines = _wrap_pixels(draw, f"Опыт: {experience}", exp_f, max_width=540, max_lines=2)
+    exp_f, exp_lines, exp_lh = _fit_wrapped_text(
+        draw, f"Опыт: {experience}", max_width=540, max_height=82, start_font_size=19, min_font_size=13, line_gap=4
+    )
     ry += 4
     for line in exp_lines:
         draw.text((224, ry), line, fill=(70, 76, 86), font=exp_f)
-        ry += 24
+        ry += exp_lh
 
     draw.line([(34, 282), (width - 34, 282)], fill=(220, 224, 230), width=2)
 
     draw.text((34, 298), "КЛЮЧЕВЫЕ НАВЫКИ:", fill=(214, 0, 28), font=_load_font(20))
-    sk_font = _load_font(21)
-    sk_lines = _wrap_pixels(draw, skills, sk_font, max_width=730, max_lines=3)
+    sk_font, sk_lines, sk_lh = _fit_wrapped_text(
+        draw, skills, max_width=730, max_height=84, start_font_size=21, min_font_size=14, line_gap=5
+    )
     y = 328
     for line in sk_lines:
         draw.text((34, y), line, fill=(30, 34, 42), font=sk_font)
-        y += 28
+        y += sk_lh
 
     draw.text((34, 418), "ПРИЧИНА УВОЛЬНЕНИЯ С ПРОШЛОЙ РАБОТЫ:", fill=(120, 125, 135), font=_load_font(18))
-    fr_lines = _wrap_pixels(draw, fired_reason, sk_font, max_width=730, max_lines=2)
+    fr_font, fr_lines, fr_lh = _fit_wrapped_text(
+        draw, fired_reason, max_width=730, max_height=76, start_font_size=21, min_font_size=14, line_gap=5
+    )
     y = 446
     for line in fr_lines:
-        draw.text((34, y), line, fill=(30, 34, 42), font=sk_font)
-        y += 28
+        draw.text((34, y), line, fill=(30, 34, 42), font=fr_font)
+        y += fr_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -769,12 +807,13 @@ def generate_breaking_news(
 
     # Main headline area.
     draw.rectangle([304, 84, 812, 330], fill=(12, 18, 34), outline=(55, 80, 130), width=2)
-    h_font = _load_font(28)
-    h_lines = _wrap_pixels(draw, headline.upper(), h_font, max_width=468, max_lines=5)
+    h_font, h_lines, h_lh = _fit_wrapped_text(
+        draw, headline.upper(), max_width=468, max_height=216, start_font_size=28, min_font_size=16, line_gap=8
+    )
     y = 104
     for line in h_lines:
         draw.text((324, y), line, fill=(250, 250, 255), font=h_font)
-        y += 40
+        y += h_lh
 
     # Red СРОЧНО banner + white info bar.
     sro_f = _load_font(25)
@@ -791,14 +830,15 @@ def generate_breaking_news(
         font=sub_f,
     )
 
-    # Bottom ticker bar (supports 2 wrapped lines so text is never truncated).
+    # Bottom ticker bar (auto-scales so full text fits without cutoff).
     draw.rectangle([0, 400, width, height], fill=(10, 14, 24))
-    tick_f = _load_font(18)
-    t_lines = _wrap_pixels(draw, f"▶ {ticker}", tick_f, max_width=790, max_lines=2)
-    ty = 428 if len(t_lines) == 1 else 414
+    tick_f, t_lines, tick_lh = _fit_wrapped_text(
+        draw, f"▶ {ticker}", max_width=790, max_height=68, start_font_size=18, min_font_size=13, line_gap=5
+    )
+    ty = 428 if len(t_lines) == 1 else 410
     for line in t_lines:
         draw.text((24, ty), line, fill=(235, 200, 70), font=tick_f)
-        ty += 26
+        ty += tick_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -835,13 +875,14 @@ def generate_tarot_card(
 
     draw.line([(60, 440), (width - 60, 440)], fill=gold, width=2)
 
-    title_font = _load_font(30)
-    lines = _wrap_pixels(draw, card_name.upper(), title_font, max_width=420, max_lines=3)
+    title_font, lines, t_lh = _fit_wrapped_text(
+        draw, card_name.upper(), max_width=420, max_height=198, start_font_size=30, min_font_size=18, line_gap=8
+    )
     y = 472
     for line in lines:
         lb = draw.textbbox((0, 0), line, font=title_font)
         draw.text(((width - (lb[2] - lb[0])) // 2, y), line, fill=(248, 240, 220), font=title_font)
-        y += 42
+        y += t_lh
 
     sub_font = _load_font(20)
     sub = _fit_line(draw, f"Для: {display_name}", sub_font, 420)
@@ -878,26 +919,28 @@ def generate_book_cover(
     ab = draw.textbbox((0, 0), author_lbl, font=author_font)
     draw.text(((width + 28 - (ab[2] - ab[0])) // 2, 46), author_lbl, fill=gold, font=author_font)
 
-    title_font = _load_font(32)
-    t_lines = _wrap_pixels(draw, book_title.upper(), title_font, max_width=430, max_lines=3)
+    title_font, t_lines, t_lh = _fit_wrapped_text(
+        draw, book_title.upper(), max_width=430, max_height=144, start_font_size=32, min_font_size=18, line_gap=8
+    )
     y = 98
     for line in t_lines:
         tb = draw.textbbox((0, 0), line, font=title_font)
         draw.text(((width + 28 - (tb[2] - tb[0])) // 2, y), line, fill=(252, 248, 240), font=title_font)
-        y += 42
+        y += t_lh
 
     ava = _load_avatar_square(avatar_bytes, display_name, 260)
     ax = (width + 28 - 260) // 2
     canvas.paste(ava, (ax, 250))
     draw.rectangle([ax, 250, ax + 260, 510], outline=gold, width=4)
 
-    sub_font = _load_font(20)
-    s_lines = _wrap_pixels(draw, subtitle, sub_font, max_width=430, max_lines=3)
+    sub_font, s_lines, s_lh = _fit_wrapped_text(
+        draw, subtitle, max_width=430, max_height=160, start_font_size=20, min_font_size=14, line_gap=6
+    )
     sy = 540
     for line in s_lines:
         sb = draw.textbbox((0, 0), line, font=sub_font)
         draw.text(((width + 28 - (sb[2] - sb[0])) // 2, sy), line, fill=(240, 228, 210), font=sub_font)
-        sy += 28
+        sy += s_lh
 
     pub = "ИЗДАТЕЛЬСТВО «БАЛАБОЛ-ПРЕСС»"
     pb = draw.textbbox((0, 0), pub, font=_load_font(17))
@@ -933,12 +976,13 @@ def generate_fine_ticket(
     draw.line([(36, 148), (width - 36, 148)], fill=(180, 185, 195), width=2)
 
     draw.text((36, 166), "СУТЬ ПРАВОНАРУШЕНИЯ:", fill=(185, 25, 25), font=_load_font(20))
-    v_font = _load_font(23)
-    v_lines = _wrap_pixels(draw, violation, v_font, max_width=660, max_lines=3)
+    v_font, v_lines, v_lh = _fit_wrapped_text(
+        draw, violation, max_width=660, max_height=120, start_font_size=23, min_font_size=14, line_gap=6
+    )
     y = 200
     for line in v_lines:
         draw.text((36, y), line, fill=(20, 22, 28), font=v_font)
-        y += 32
+        y += v_lh
 
     fine_f = _load_font(25)
     fine_t = f"ШТРАФ: {amount} БАЛЛОВ"
@@ -1039,21 +1083,24 @@ def generate_passport_card(
     draw.text((rx, 232), _fit_line(draw, stats_line, small_f, max_rw), fill=(25, 28, 35), font=small_f)
 
     draw.text((rx, 266), "ОСОБЫЕ ПРИМЕТЫ:", fill=maroon, font=lbl_f)
-    trait_lines = _wrap_pixels(draw, traits, small_f, max_width=max_rw, max_lines=3)
+    trait_font, trait_lines, trait_lh = _fit_wrapped_text(
+        draw, traits, max_width=max_rw, max_height=86, start_font_size=19, min_font_size=13, line_gap=5
+    )
     ty = 288
     for line in trait_lines:
-        draw.text((rx, ty), line, fill=(35, 38, 45), font=small_f)
-        ty += 25
+        draw.text((rx, ty), line, fill=(35, 38, 45), font=trait_font)
+        ty += trait_lh
 
     # Bottom quote box.
     draw.rectangle([38, 382, width - 38, height - 32], fill=(240, 232, 218), outline=(185, 165, 135), width=2)
     draw.text((52, 392), "КОРОННАЯ ЦИТАТА:", fill=maroon, font=lbl_f)
-    q_f = _load_font(18)
-    q_lines = _wrap_pixels(draw, f"«{quote}»", q_f, max_width=width - 108, max_lines=2)
+    q_f, q_lines, q_lh = _fit_wrapped_text(
+        draw, f"«{quote}»", max_width=width - 108, max_height=66, start_font_size=18, min_font_size=12, line_gap=4
+    )
     qy = 416
     for line in q_lines:
         draw.text((52, qy), line, fill=(30, 32, 38), font=q_f)
-        qy += 24
+        qy += q_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -1125,20 +1172,104 @@ def generate_shame_poster(chat_title: str, summary: dict[str, object]) -> bytes:
     draw.text((46, qy1 + 16), "ЗОЛОТАЯ ЦИТАТА ИЗ АРХИВА", fill=(230, 185, 85), font=lbl_f)
 
     q_val = summary.get("quote")
-    q_f = _load_font(20)
     if isinstance(q_val, tuple) and len(q_val) == 2:
         q_author, q_text = str(q_val[0]), str(q_val[1])
-        q_lines = _wrap_pixels(draw, f"«{q_text}» — {q_author}", q_f, max_width=width - 96, max_lines=3)
+        q_f, q_lines, q_lh = _fit_wrapped_text(
+            draw,
+            f"«{q_text}» — {q_author}",
+            max_width=width - 96,
+            max_height=max(60, qy2 - qy1 - 58),
+            start_font_size=20,
+            min_font_size=13,
+            line_gap=6,
+        )
     else:
+        q_f = _load_font(20)
+        q_lh = 28
         q_lines = ["Пока никто не сохранил ни одной крылатой фразы (/цитата)."]
 
     cy = qy1 + 48
     for line in q_lines:
         draw.text((46, cy), line, fill=(245, 240, 225), font=q_f)
-        cy += 28
+        cy += q_lh
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
     return buf.getvalue()
 
+def generate_weekly_poster(
+    chat_title: str, stats: dict[str, object], digest: dict[str, str]
+) -> bytes:
+    """Create a dark-editorial 'Weekly Digest' poster PNG (900x760) for admins."""
+    width, height = 900, 760
+    canvas = Image.new("RGB", (width, height), color=(14, 18, 26))
+    draw = ImageDraw.Draw(canvas)
 
+    draw.rectangle([14, 14, width - 14, height - 14], outline=(52, 60, 80), width=2)
+    draw.rectangle([14, 14, width - 14, 114], fill=(24, 58, 115))
+    draw.rectangle([14, 111, width - 14, 115], fill=(95, 180, 255))
+
+    title_f = _load_font(34)
+    sub_f = _load_font(19)
+    draw.text((38, 26), "ИТОГИ НЕДЕЛИ ЧАТА", fill=(245, 250, 255), font=title_f)
+    msg_cnt = int(stats.get("msg_count") or 0)
+    cases_cnt = int(stats.get("cases_count") or 0)
+    treasury = int(stats.get("treasury") or 0)
+    sub_txt = _fit_line(
+        draw,
+        f"{chat_title}  •  Сообщений: {msg_cnt}  •  Судов: {cases_cnt}  •  Общак: {treasury} б.",
+        sub_f,
+        width - 76,
+    )
+    draw.text((38, 74), sub_txt, fill=(175, 215, 255), font=sub_f)
+
+    lbl_f = _load_font(15)
+    body_f = _load_font(20)
+
+    # Top row: 2 compact stat cards (Top flooders + Top defendants).
+    flooders = stats.get("top_flooders") or []
+    defendants = stats.get("top_defendants") or []
+
+    def _draw_list_card(x1: int, y1: int, x2: int, y2: int, title: str, accent: tuple[int, int, int], items: list) -> None:
+        draw.rounded_rectangle([x1, y1, x2, y2], radius=12, fill=(22, 26, 36), outline=(48, 54, 72), width=2)
+        draw.rectangle([x1, y1 + 12, x1 + 6, y2 - 12], fill=accent)
+        draw.text((x1 + 22, y1 + 14), title, fill=accent, font=lbl_f)
+        yy = y1 + 42
+        if not items:
+            draw.text((x1 + 22, yy), "Пока пусто", fill=(160, 168, 185), font=body_f)
+            return
+        for idx, (who, cnt) in enumerate(items[:3], 1):  # type: ignore[misc]
+            line = _fit_line(draw, f"{idx}. {who} — {cnt}", body_f, x2 - x1 - 40)
+            draw.text((x1 + 22, yy), line, fill=(238, 242, 248), font=body_f)
+            yy += 30
+
+    _draw_list_card(28, 134, 440, 276, "ТОП ФЛУДЕРОВ (7 ДНЕЙ)", (75, 175, 245), list(flooders))  # type: ignore[arg-type]
+    _draw_list_card(460, 134, width - 28, 276, "ЧАЩЕ ВСЕГО ПОД СУДОМ", (235, 95, 95), list(defendants))  # type: ignore[arg-type]
+
+    # Bottom 3 narrative sections from LLM.
+    sections = [
+        ("ГЛАВНЫЕ ТЕМЫ НЕДЕЛИ", (95, 205, 145), digest.get("topics", ""), 294, 434),
+        ("ДРАМА / СРАЧ НЕДЕЛИ", (240, 155, 65), digest.get("drama", ""), 450, 586),
+        ("ГЕРОЙ / МЕМ НЕДЕЛИ", (185, 130, 245), digest.get("mvp", ""), 602, height - 28),
+    ]
+    for sec_title, accent, content, y1, y2 in sections:
+        draw.rounded_rectangle([28, y1, width - 28, y2], radius=12, fill=(22, 26, 36), outline=(48, 54, 72), width=2)
+        draw.rectangle([28, y1 + 12, 34, y2 - 12], fill=accent)
+        draw.text((50, y1 + 14), sec_title, fill=accent, font=lbl_f)
+        font, lines, lh = _fit_wrapped_text(
+            draw,
+            content or "—",
+            max_width=width - 104,
+            max_height=max(44, y2 - y1 - 48),
+            start_font_size=19,
+            min_font_size=13,
+            line_gap=5,
+        )
+        cy = y1 + 40
+        for line in lines:
+            draw.text((50, cy), line, fill=(238, 242, 248), font=font)
+            cy += lh
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue()

@@ -7,7 +7,7 @@ import html
 import logging
 import random
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -23,7 +23,7 @@ from aiogram.types import (
 from bot.config import Settings, is_root_user
 from bot.db import CourtCase, Database
 from bot.images import generate_mugshot
-from bot.llm import FALLBACK_TITLES, TribunalBrain
+from bot.llm import FALLBACK_TITLES, TribunalBrain, reset_chat_kindness, set_chat_kindness
 
 logger = logging.getLogger(__name__)
 router = Router(name="court")
@@ -34,6 +34,9 @@ _CASE_TITLES: dict[int, str] = {}
 _PENDING_DEFENSE: dict[tuple[int, int], tuple[asyncio.Event, list[str]]] = {}
 # Court immunity expiry (monotonic timestamp) keyed by (chat_id, user_id).
 _COURT_IMMUNITY: dict[tuple[int, int], float] = {}
+# Active court session token keyed by chat_id to prevent concurrent courts in one chat.
+_ACTIVE_COURTS: dict[int, object] = {}
+_ACTIVE_COURT_INFO: dict[int, dict[str, Any]] = {}
 
 
 def grant_court_immunity(chat_id: int, user_id: int, minutes: int = 15) -> None:
@@ -366,6 +369,28 @@ async def _finalize_case_after_delay(
     defendant_id: int,
     def_name: str,
     message_id: int,
+    token: Optional[object] = None,
+) -> None:
+    try:
+        await _finalize_case_inner(
+            bot, db, settings, case_id, base_caption, chat_id, defendant_id, def_name, message_id
+        )
+    finally:
+        if token is not None and _ACTIVE_COURTS.get(chat_id) is token:
+            _ACTIVE_COURTS.pop(chat_id, None)
+            _ACTIVE_COURT_INFO.pop(chat_id, None)
+
+
+async def _finalize_case_inner(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    case_id: int,
+    base_caption: str,
+    chat_id: int,
+    defendant_id: int,
+    def_name: str,
+    message_id: int,
 ) -> None:
     # Phase 1: Defense window.
     key = (chat_id, defendant_id)
@@ -407,7 +432,11 @@ async def _finalize_case_after_delay(
     except Exception:
         pass
 
-    await asyncio.sleep(settings.vote_duration_sec)
+    try:
+        await asyncio.sleep(settings.vote_duration_sec)
+    except asyncio.CancelledError:
+        await _unmute_after_vote(bot, chat_id, defendant_id)
+        raise
     await _unmute_after_vote(bot, chat_id, defendant_id)
 
     case = await db.get_case(case_id)
@@ -603,103 +632,130 @@ async def cmd_court(
         target_text = "[скинул какую-то дичь без текста]"
 
     chat_id = message.chat.id
-    if defendant.id != plaintiff.id and await db.consume_reverse_card(chat_id, defendant.id):
-        orig_def = _display_name(defendant.username, defendant.full_name)
-        orig_pl = _display_name(plaintiff.username, plaintiff.full_name)
-        defendant, plaintiff = plaintiff, defendant
-        await message.reply(
-            f"🃏 <b>UNO REVERSE!</b> {html.escape(orig_def)} разыграл Карту Реверса — "
-            f"на скамью подсудимых отправляется сам истец {html.escape(orig_pl)}!",
-            parse_mode="HTML",
-        )
+    if chat_id in _ACTIVE_COURTS:
+        await message.reply("⚖️ В этом чате уже идёт суд! Дождись окончания текущего заседания.")
+        return
 
-    def_name = _display_name(defendant.username, defendant.full_name)
-    pl_name = _display_name(plaintiff.username, plaintiff.full_name)
-
-    await db.upsert_user(chat_id, defendant.id, defendant.username or "", defendant.full_name)
-    await db.upsert_user(chat_id, plaintiff.id, plaintiff.username or "", plaintiff.full_name)
-
-    wait_msg = await message.reply("⚖️ Завожу дело, поднимаю архивы...")
-
-    context = await db.get_user_context(chat_id, defendant.id, limit=15)
-    old_quotes = await db.get_user_old_quotes(
-        chat_id, defendant.id, exclude_text=target_text, limit=2
-    )
-
-    analysis = await brain.analyze_court_case(
-        defendant_name=def_name,
-        target_text=target_text,
-        context_messages=context,
-        old_quotes=old_quotes,
-    )
-
-    case_id = await db.create_case(
-        chat_id=chat_id,
-        plaintiff_id=plaintiff.id,
-        defendant_id=defendant.id,
-        defendant_name=def_name,
-        article=analysis.article,
-        accusation=analysis.accusation,
-    )
-    _CASE_TITLES[case_id] = analysis.shame_title
-    if consume_double_verdict(chat_id, plaintiff.id):
-        _DOUBLE_VERDICT_CASES.add(case_id)
-
-    avatar_bytes = await _fetch_avatar_bytes(bot, defendant.id)
-    mugshot_bytes = generate_mugshot(
-        avatar_bytes=avatar_bytes,
-        display_name=def_name,
-        case_id=case_id,
-        article=analysis.article,
-    )
-
-    witness = await db.get_random_chat_witness(chat_id, (defendant.id, plaintiff.id, me.id))
-    witness_line = (
-        f"\n👀 <b>Свидетель по делу:</b> {html.escape(witness[1])} (зацени цирк)"
-        if witness
-        else ""
-    )
-
-    base_caption = (
-        f"⚖️ <b>ТРИБУНАЛ ЧАТА // ДЕЛО №{case_id:04d}</b>\n"
-        f"👤 <b>Подсудимый:</b> {html.escape(def_name)}\n"
-        f"🫵 <b>Истец:</b> {html.escape(pl_name)}\n"
-        f"📜 <b>Статья:</b> <code>{html.escape(analysis.article)}</code>\n\n"
-        f"{html.escape(analysis.accusation)}"
-        f"{witness_line}"
-    )
-    defense_caption = (
-        f"{base_caption}\n\n"
-        f"🎤 <b>{html.escape(def_name)}</b>, у тебя <b>{settings.defense_duration_sec} сек.</b> "
-        f"чтобы оправдаться! Пиши прямо в чат, потом начнутся дебаты присяжных."
-    )
-
-    sent = await message.answer_photo(
-        photo=BufferedInputFile(mugshot_bytes, filename=f"mugshot_{case_id}.png"),
-        caption=defense_caption,
-        parse_mode="HTML",
-        reply_to_message_id=target_msg.message_id,
-    )
-    await db.set_case_message_id(case_id, sent.message_id)
-
+    court_token = object()
+    _ACTIVE_COURTS[chat_id] = court_token
     try:
-        await wait_msg.delete()
-    except Exception:
-        pass
+        if defendant.id != plaintiff.id and await db.consume_reverse_card(chat_id, defendant.id):
+            orig_def = _display_name(defendant.username, defendant.full_name)
+            orig_pl = _display_name(plaintiff.username, plaintiff.full_name)
+            defendant, plaintiff = plaintiff, defendant
+            await message.reply(
+                f"🃏 <b>UNO REVERSE!</b> {html.escape(orig_def)} разыграл Карту Реверса — "
+                f"на скамью подсудимых отправляется сам истец {html.escape(orig_pl)}!",
+                parse_mode="HTML",
+            )
 
-    asyncio.create_task(
-        _finalize_case_after_delay(
-            bot,
-            db,
-            settings,
-            case_id,
-            base_caption,
-            chat_id,
-            defendant.id,
-            def_name,
-            sent.message_id,
+        def_name = _display_name(defendant.username, defendant.full_name)
+        pl_name = _display_name(plaintiff.username, plaintiff.full_name)
+
+        await db.upsert_user(chat_id, defendant.id, defendant.username or "", defendant.full_name)
+        await db.upsert_user(chat_id, plaintiff.id, plaintiff.username or "", plaintiff.full_name)
+
+        wait_msg = await message.reply("⚖️ Завожу дело, поднимаю архивы...")
+
+        context = await db.get_user_context(chat_id, defendant.id, limit=15)
+        old_quotes = await db.get_user_old_quotes(
+            chat_id, defendant.id, exclude_text=target_text, limit=2
         )
-    )
+
+        def_memory = await db.get_user_memory(chat_id, defendant.id)
+        def_k_tok = set_chat_kindness(
+            await db.get_effective_kindness(chat_id, defendant.id)
+        )
+        try:
+            analysis = await brain.analyze_court_case(
+                defendant_name=def_name,
+                target_text=target_text,
+                context_messages=context,
+                old_quotes=old_quotes,
+                memory_facts=def_memory,
+            )
+        finally:
+            reset_chat_kindness(def_k_tok)
+
+        case_id = await db.create_case(
+            chat_id=chat_id,
+            plaintiff_id=plaintiff.id,
+            defendant_id=defendant.id,
+            defendant_name=def_name,
+            article=analysis.article,
+            accusation=analysis.accusation,
+        )
+        _CASE_TITLES[case_id] = analysis.shame_title
+        if consume_double_verdict(chat_id, plaintiff.id):
+            _DOUBLE_VERDICT_CASES.add(case_id)
+
+        avatar_bytes = await _fetch_avatar_bytes(bot, defendant.id)
+        mugshot_bytes = generate_mugshot(
+            avatar_bytes=avatar_bytes,
+            display_name=def_name,
+            case_id=case_id,
+            article=analysis.article,
+        )
+
+        witness = await db.get_random_chat_witness(chat_id, (defendant.id, plaintiff.id, me.id))
+        witness_line = (
+            f"\n👀 <b>Свидетель по делу:</b> {html.escape(witness[1])} (зацени цирк)"
+            if witness
+            else ""
+        )
+
+        base_caption = (
+            f"⚖️ <b>ТРИБУНАЛ ЧАТА // ДЕЛО №{case_id:04d}</b>\n"
+            f"👤 <b>Подсудимый:</b> {html.escape(def_name)}\n"
+            f"🫵 <b>Истец:</b> {html.escape(pl_name)}\n"
+            f"📜 <b>Статья:</b> <code>{html.escape(analysis.article)}</code>\n\n"
+            f"{html.escape(analysis.accusation)}"
+            f"{witness_line}"
+        )
+        defense_caption = (
+            f"{base_caption}\n\n"
+            f"🎤 <b>{html.escape(def_name)}</b>, у тебя <b>{settings.defense_duration_sec} сек.</b> "
+            f"чтобы оправдаться! Пиши прямо в чат, потом начнутся дебаты присяжных."
+        )
+
+        sent = await message.answer_photo(
+            photo=BufferedInputFile(mugshot_bytes, filename=f"mugshot_{case_id}.png"),
+            caption=defense_caption,
+            parse_mode="HTML",
+            reply_to_message_id=target_msg.message_id,
+        )
+        await db.set_case_message_id(case_id, sent.message_id)
+
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+
+        task = asyncio.create_task(
+            _finalize_case_after_delay(
+                bot,
+                db,
+                settings,
+                case_id,
+                base_caption,
+                chat_id,
+                defendant.id,
+                def_name,
+                sent.message_id,
+                token=court_token,
+            )
+        )
+        _ACTIVE_COURT_INFO[chat_id] = {
+            "case_id": case_id,
+            "defendant_id": defendant.id,
+            "def_name": def_name,
+            "message_id": sent.message_id,
+            "task": task,
+        }
+    except Exception:
+        if _ACTIVE_COURTS.get(chat_id) is court_token:
+            _ACTIVE_COURTS.pop(chat_id, None)
+        raise
 
 
 @router.callback_query(F.data.startswith("vote:"))
@@ -853,6 +909,8 @@ async def cb_bribe(
     await db.adjust_points(case.chat_id, case.defendant_id, -settings.bribe_cost)
     await db.adjust_treasury(case.chat_id, settings.bribe_cost)
     _CASE_TITLES.pop(case_id, None)
+    _ACTIVE_COURTS.pop(case.chat_id, None)
+    _ACTIVE_COURT_INFO.pop(case.chat_id, None)
     await _unmute_after_vote(bot, case.chat_id, case.defendant_id)
 
     if callback.message:
@@ -906,3 +964,54 @@ async def cb_bribe(
         parse_mode="HTML",
         reply_to_message_id=case.message_id,
     )
+
+
+async def force_stop_court(bot: Bot, db: Database, chat_id: int) -> tuple[bool, str]:
+    has_token = chat_id in _ACTIVE_COURTS
+    info = _ACTIVE_COURT_INFO.pop(chat_id, None)
+    _ACTIVE_COURTS.pop(chat_id, None)
+
+    if not has_token and not info:
+        return False, "⚖️ В этом чате сейчас нет активного суда."
+
+    if not info:
+        return True, "⚖️ Подготовка суда остановлена."
+
+    task = info.get("task")
+    if task and not task.done():
+        task.cancel()
+
+    case_id = int(info["case_id"])
+    defendant_id = int(info["defendant_id"])
+    def_name = str(info.get("def_name", "подсудимый"))
+    message_id = info.get("message_id")
+
+    _PENDING_DEFENSE.pop((chat_id, defendant_id), None)
+    _CASE_TITLES.pop(case_id, None)
+    _DOUBLE_VERDICT_CASES.discard(case_id)
+    await _unmute_after_vote(bot, chat_id, defendant_id)
+    await db.close_case(case_id, "stopped_by_admin")
+    if message_id:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=int(message_id), reply_markup=None
+            )
+        except Exception:
+            pass
+    return True, (
+        f"🛑 Суд по делу №{case_id:04d} остановлен админом. "
+        f"{html.escape(def_name)} свободен (и размучен, если был в муте)."
+    )
+
+
+@router.message(Command("стопсуд", "stopcourt"))
+async def cmd_stop_court(message: Message, bot: Bot, db: Database) -> None:
+    if not message.from_user:
+        return
+    if not is_root_user(message.from_user) and message.chat.type in ("group", "supergroup"):
+        m = await bot.get_chat_member(message.chat.id, message.from_user.id)
+        if m.status not in ("administrator", "creator"):
+            await message.reply("⚖️ Останавливать суд может только админ чата!")
+            return
+    _ok, msg_text = await force_stop_court(bot, db, message.chat.id)
+    await message.reply(msg_text, parse_mode="HTML")

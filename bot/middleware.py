@@ -9,6 +9,7 @@ from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from bot.config import is_ignored_chat, is_root_user
+from bot.llm import reset_chat_kindness, set_chat_kindness
 
 HEAVY_COMMANDS = {
     "суд", "sud", "court",
@@ -70,6 +71,67 @@ HEAVY_COMMANDS = {
     "разведка", "intel", "аналитика",
 }
 
+_COMMAND_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("рулетка", "roulette", "казино"),
+    ("суд", "sud", "court"),
+    ("дуэль", "duel"),
+    ("ограбить", "rob"),
+    ("рейд", "raid"),
+    ("шип", "свадьба", "ship"),
+    ("анекдот", "joke"),
+    ("гороскоп", "horoscope"),
+    ("газета", "news", "чп"),
+    ("summary", "саммари", "итоги", "tldr"),
+    ("подстава", "fake", "фейк"),
+    ("рожа", "ава", "roast_ava"),
+    ("справка", "psycho", "durka"),
+    ("переобулся", "flipflop", "pereobulsya"),
+    ("срач", "бой", "fight"),
+    ("пиздеж", "пиздёж", "перевод", "bs"),
+    ("полиграф", "polygraph"),
+    ("цитата", "quote"),
+    ("доеб", "хуйня", "доёб", "doeb"),
+    ("лотерея", "lottery", "котёл"),
+    ("дилемма", "dilemma", "крыса"),
+    ("барабан", "drum", "курок"),
+    ("лутбокс", "коробка", "lootbox"),
+    ("дебаты", "debate"),
+    ("взлом", "hack"),
+    ("таро", "tarot"),
+    ("штраф", "fine"),
+    ("паспорт", "passport"),
+    ("допрос", "интервью", "interrogation"),
+    ("таймаут", "timeout", "кд", "cooldown"),
+)
+
+COMMAND_ALIASES: dict[str, str] = {
+    alias: group[0]
+    for group in _COMMAND_ALIAS_GROUPS
+    for alias in group
+}
+
+GAME_COMMANDS: set[str] = {
+    "рулетка", "дуэль", "ограбить", "взлом", "рейд",
+    "ставка", "bet",
+    "лотерея", "дилемма", "барабан", "лутбокс", "дебаты",
+}
+
+
+def normalize_command_name(cmd: str) -> str:
+    clean = cmd.strip().lstrip("/").split("@")[0].lower()
+    return COMMAND_ALIASES.get(clean, clean)
+
+
+def format_cooldown(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} сек."
+    mins, secs = divmod(seconds, 60)
+    if mins < 60:
+        return f"{mins} мин. {secs} сек." if secs else f"{mins} мин."
+    hours, mins = divmod(mins, 60)
+    return f"{hours} ч. {mins} мин." if mins else f"{hours} ч."
+
 CHAT_WIDE_COMMANDS = {
     "суд", "sud", "court",
     "summary", "саммари", "итоги", "tldr",
@@ -100,7 +162,27 @@ class CooldownMiddleware(BaseMiddleware):
         self.chat_wide_sec = chat_wide_sec
         self._user_last: dict[tuple[int, int], float] = {}
         self._chat_last: dict[tuple[int, str], float] = {}
+        self._custom_last: dict[tuple[int, int, str], float] = {}
         self._warned_until: dict[tuple[int, int], float] = {}
+
+    def check_custom_cooldown(
+        self,
+        chat_id: int,
+        user_id: int,
+        cmd: str,
+        cooldown_sec: int,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        if cooldown_sec <= 0:
+            return True, 0
+        ts = time.monotonic() if now is None else now
+        canonical = normalize_command_name(cmd)
+        key = (chat_id, user_id, canonical)
+        last = self._custom_last.get(key)
+        if last is not None and ts - last < cooldown_sec:
+            return False, max(1, int(cooldown_sec - (ts - last)))
+        self._custom_last[key] = ts
+        return True, 0
 
     def check_allowed(
         self, chat_id: int, user_id: int, cmd: str, now: float | None = None
@@ -159,38 +241,68 @@ class CooldownMiddleware(BaseMiddleware):
         chat_id = event.chat.id
         user_id = event.from_user.id
 
-        if (
-            db is not None
-            and not is_root_user(event.from_user)
-            and await db.is_user_ignored(chat_id, user_id)
-        ):
-            if raw_text.startswith("/"):
-                cmd = raw_text[1:].split()[0].split("@")[0].lower()
-                if cmd not in ("суд", "sud", "court"):
-                    return None
-            else:
-                # Let non-command messages reach on_chat_message only for court defense capture.
+        kindness_token = None
+        if db is not None:
+            kindness_token = set_chat_kindness(
+                await db.get_effective_kindness(chat_id, user_id)
+            )
+        try:
+            if (
+                db is not None
+                and not is_root_user(event.from_user)
+                and await db.is_user_ignored(chat_id, user_id)
+            ):
+                if raw_text.startswith("/"):
+                    cmd = raw_text[1:].split()[0].split("@")[0].lower()
+                    if cmd not in ("суд", "sud", "court"):
+                        return None
+                else:
+                    # Let non-command messages reach on_chat_message only for court defense capture.
+                    return await handler(event, data)
+
+            if not event.text:
                 return await handler(event, data)
 
-        if not event.text:
-            return await handler(event, data)
+            text = event.text.strip()
+            if not text.startswith("/"):
+                return await handler(event, data)
 
-        text = event.text.strip()
-        if not text.startswith("/"):
-            return await handler(event, data)
+            cmd = text[1:].split()[0].split("@")[0].lower()
+            now = time.monotonic()
 
-        cmd = text[1:].split()[0].split("@")[0].lower()
-        now = time.monotonic()
+            allowed, left = self.check_allowed(chat_id, user_id, cmd, now=now)
+            if allowed:
+                canonical = normalize_command_name(cmd)
+                if db is not None and canonical in GAME_COMMANDS and await db.is_games_stopped(chat_id):
+                    try:
+                        await event.reply("🎮 Игры и ставки в этом чате сейчас на паузе (админ включил /стопигры).")
+                    except Exception:
+                        pass
+                    return None
+                if db is not None and canonical not in ("рулетка", "таймаут"):
+                    custom_cd = await db.get_command_cooldown(chat_id, canonical)
+                    if custom_cd is not None and custom_cd > 0:
+                        ok_custom, left_custom = self.check_custom_cooldown(
+                            chat_id, user_id, canonical, custom_cd, now=now
+                        )
+                        if not ok_custom:
+                            try:
+                                await event.reply(
+                                    f"⏳ Таймаут на /{cmd}! Подожди ещё {format_cooldown(left_custom)}."
+                                )
+                            except Exception:
+                                pass
+                            return None
+                return await handler(event, data)
 
-        allowed, left = self.check_allowed(chat_id, user_id, cmd, now=now)
-        if allowed:
-            return await handler(event, data)
-
-        w_key = (chat_id, user_id)
-        if now >= self._warned_until.get(w_key, 0.0):
-            self._warned_until[w_key] = now + left
-            try:
-                await event.reply(f"⏳ Не части, братан! Подожди ещё {left} сек.")
-            except Exception:
-                pass
-        return None
+            w_key = (chat_id, user_id)
+            if now >= self._warned_until.get(w_key, 0.0):
+                self._warned_until[w_key] = now + left
+                try:
+                    await event.reply(f"⏳ Не части, братан! Подожди ещё {left} сек.")
+                except Exception:
+                    pass
+            return None
+        finally:
+            if kindness_token is not None:
+                reset_chat_kindness(kindness_token)

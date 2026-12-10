@@ -22,6 +22,7 @@ from aiogram.types import (
 
 from bot.config import Settings, is_root_user
 from bot.db import Database
+from bot.middleware import format_cooldown, normalize_command_name
 from bot.handlers.court import (
     _COURT_IMMUNITY,
     _build_jury_keyboard,
@@ -168,8 +169,10 @@ _PENDING_DUELS: dict[int, PendingDuel] = {}
 _ROB_LAST: dict[tuple[int, int], float] = {}
 _ROB_TARGET_LAST: dict[tuple[int, int], float] = {}
 _FINE_TARGET_LAST: dict[tuple[int, int], float] = {}
+_ROULETTE_LAST: dict[tuple[int, int], float] = {}
 ROB_TARGET_COOLDOWN_SEC = 900
 FINE_TARGET_COOLDOWN_SEC = 300
+ROULETTE_COOLDOWN_SEC = 1800
 
 
 def _display_name(username: Optional[str], full_name: Optional[str]) -> str:
@@ -644,6 +647,20 @@ async def cmd_roulette(message: Message, db: Database) -> None:
         await message.reply(f"🎰 Нищеброд! У тебя {have} б., а ставишь {stake} б.")
         return
 
+    override_cd = await db.get_command_cooldown(chat_id, "рулетка")
+    cooldown_sec = ROULETTE_COOLDOWN_SEC if override_cd is None else override_cd
+    if cooldown_sec > 0:
+        now = time.monotonic()
+        key = (chat_id, user.id)
+        last = _ROULETTE_LAST.get(key)
+        if last is not None and now - last < cooldown_sec:
+            left_sec = int(cooldown_sec - (now - last))
+            await message.reply(
+                f"🎰 Рулетка остывает! Следующая крутка через {format_cooldown(left_sec)}."
+            )
+            return
+        _ROULETTE_LAST[key] = now
+
     roll = random.random()
     if roll < 0.05:
         win = stake * 4
@@ -663,6 +680,330 @@ async def cmd_roulette(message: Message, db: Database) -> None:
         await db.adjust_treasury(chat_id, stake)
         await message.reply(
             f"💸 <b>ПРОЁБАНО!</b> {html.escape(name)} спустил <b>{stake} б.</b> в казино (всё ушло в /общак, баланс: {bal} б.)!",
+            parse_mode="HTML",
+        )
+
+
+def _parse_duration_sec(raw: str) -> Optional[int]:
+    """Parse duration like '30м', '10m', '45с', '1ч', '300', '0', or 'сброс' (-1)."""
+    s = raw.strip().lower()
+    if s in ("сброс", "reset", "default", "дефолт"):
+        return -1
+    if s in ("off", "выкл", "нет"):
+        return 0
+    if s.isdigit():
+        return min(86400, int(s))
+
+    for suffix, mult in (
+        ("сек", 1), ("с", 1), ("sec", 1), ("s", 1),
+        ("мин", 60), ("м", 60), ("min", 60), ("m", 60),
+        ("час", 3600), ("ч", 3600), ("hr", 3600), ("h", 3600),
+    ):
+        if s.endswith(suffix):
+            num = s[: -len(suffix)].strip()
+            if num.isdigit():
+                return min(86400, int(num) * mult)
+    return None
+
+
+_DEFAULT_TIMEOUT_HINTS: dict[str, str] = {
+    "рулетка": "30 мин. (по умолчанию)",
+    "ограбить": "5 мин. (игрок) / 15 мин. (цель)",
+    "рейд": "5 мин. (на чат)",
+    "налог": "5 мин. (на чат)",
+    "штраф": "5 мин. (на цель)",
+    "взлом": "3 мин.",
+    "репорт": "1 мин.",
+}
+
+
+@router.message(Command("таймаут", "timeout", "кд", "cooldown"))
+async def cmd_timeout(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    chat_id = message.chat.id
+    parts = (message.text or "").split()[1:]
+
+    if not parts:
+        all_cds = await db.get_all_command_cooldowns(chat_id)
+        lines = ["⏱ <b>Таймауты команд в этом чате:</b>"]
+        if all_cds:
+            lines.append("\n<b>Настроенные админами:</b>")
+            for c, sec in all_cds.items():
+                val = "отключён" if sec == 0 else format_cooldown(sec)
+                lines.append(f"• <code>/{html.escape(c)}</code> — <b>{val}</b>")
+        else:
+            lines.append("• <i>Индивидуальных настроек от админов пока нет.</i>")
+
+        lines.append("\n<b>Текущие встроенные таймауты:</b>")
+        for cmd_name, desc in _DEFAULT_TIMEOUT_HINTS.items():
+            if cmd_name == "рулетка" and "рулетка" in all_cds:
+                ov = all_cds["рулетка"]
+                val = "отключён" if ov == 0 else format_cooldown(ov)
+                lines.append(f"• <code>/рулетка</code> — <b>{val}</b> <i>(переопределён)</i>")
+            else:
+                lines.append(f"• <code>/{cmd_name}</code> — {desc}")
+        lines.append("• <i>Общий антиспам: тяжёлые команды — 10 сек., лёгкие — 3 сек., чат-команды — 15 сек.</i>")
+
+        lines.append(
+            "\n<b>Как настроить:</b>\n"
+            "• <code>/таймаут рулетка 30м</code> — 30 минут\n"
+            "• <code>/таймаут анекдот 60с</code> — 60 секунд\n"
+            "• <code>/таймаут дуэль 2ч</code> — 2 часа\n"
+            "• <code>/таймаут рулетка 0</code> — убрать таймаут\n"
+            "• <code>/таймаут рулетка сброс</code> — вернуть по умолчанию"
+        )
+        await message.reply("\n".join(lines), parse_mode="HTML")
+        return
+
+    raw_cmd = parts[0].strip().lstrip("/").split("@")[0].lower()
+    if not raw_cmd:
+        await message.reply("⏱ Укажи команду, например: <code>/таймаут рулетка 30м</code>", parse_mode="HTML")
+        return
+    canonical = normalize_command_name(raw_cmd)
+
+    if len(parts) == 1:
+        cur = await db.get_command_cooldown(chat_id, canonical)
+        if cur is None:
+            default_note = _DEFAULT_TIMEOUT_HINTS.get(canonical, "стандартный (антиспам 3–15 сек.)")
+            await message.reply(
+                f"⏱ Для <code>/{html.escape(canonical)}</code> отдельный таймаут не задан — {default_note}.",
+                parse_mode="HTML",
+            )
+        elif cur == 0:
+            await message.reply(
+                f"⏱ Для <code>/{html.escape(canonical)}</code> таймаут <b>отключён</b>.",
+                parse_mode="HTML",
+            )
+        else:
+            await message.reply(
+                f"⏱ Таймаут для <code>/{html.escape(canonical)}</code>: <b>{format_cooldown(cur)}</b>.",
+                parse_mode="HTML",
+            )
+        return
+
+    dur = _parse_duration_sec(parts[1])
+    if dur is None:
+        await message.reply(
+            "❌ Не понял время. Примеры: <code>30м</code>, <code>60с</code>, <code>1ч</code>, <code>300</code>, <code>0</code>, <code>сброс</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    if dur < 0:
+        await db.delete_command_cooldown(chat_id, canonical)
+        if canonical == "рулетка":
+            for k in [k for k in _ROULETTE_LAST if k[0] == chat_id]:
+                _ROULETTE_LAST.pop(k, None)
+        default_note = " (вернулся стандартный 30 мин.)" if canonical == "рулетка" else ""
+        await message.reply(
+            f"♻️ Таймаут для <code>/{html.escape(canonical)}</code> сброшен{default_note}.",
+            parse_mode="HTML",
+        )
+        return
+
+    await db.set_command_cooldown(chat_id, canonical, dur)
+    if canonical == "рулетка" and dur == 0:
+        for k in [k for k in _ROULETTE_LAST if k[0] == chat_id]:
+            _ROULETTE_LAST.pop(k, None)
+    if dur == 0:
+        await message.reply(
+            f"🔓 Таймаут для <code>/{html.escape(canonical)}</code> <b>отключён</b>.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f"⏱ Таймаут для <code>/{html.escape(canonical)}</code> установлен: <b>{format_cooldown(dur)}</b> (макс. 24 ч.).",
+            parse_mode="HTML",
+        )
+
+
+def _kindness_label(k: int) -> str:
+    if k <= 0:
+        return "😈 Классический токсичный трибунал"
+    if k < 30:
+        return "😏 Чуть мягче, с лёгкой иронией"
+    if k < 60:
+        return "🙂 Дружелюбный и добродушный приятель"
+    if k < 90:
+        return "🥰 Очень добрый, без мата и токсичности"
+    return "🕊 Максимальная доброта и поддержка"
+
+
+@router.message(Command("доброта", "kindness"))
+async def cmd_kindness(message: Message, bot: Bot, db: Database) -> None:
+    if not await _require_admin(message, bot):
+        return
+    if not message.from_user:
+        return
+    chat_id = message.chat.id
+    user = message.from_user
+    await db.upsert_user(chat_id, user.id, user.username or "", user.full_name)
+    parts = (message.text or "").split()[1:]
+
+    def _parse_val(token: str) -> Optional[int]:
+        s = token.strip().lower()
+        if s in ("сброс", "reset", "default", "дефолт"):
+            return -1
+        s = s.rstrip("%")
+        if s.lstrip("-").isdigit():
+            return max(0, min(100, int(s)))
+        return None
+
+    # Reply to another user without mention: /доброта [значение]
+    reply_target: Optional[tuple[int, str]] = None
+    if (
+        message.reply_to_message
+        and message.reply_to_message.from_user
+        and message.reply_to_message.from_user.id != user.id
+    ):
+        ru = message.reply_to_message.from_user
+        await db.upsert_user(chat_id, ru.id, ru.username or "", ru.full_name)
+        reply_target = (ru.id, _display_name(ru.username, ru.full_name))
+
+    if not parts:
+        if reply_target is not None:
+            tid, tname = reply_target
+            personal = await db.get_user_kindness(chat_id, tid)
+            eff = await db.get_effective_kindness(chat_id, tid)
+            src = "личная настройка" if personal is not None else "общий уровень чата"
+            await message.reply(
+                f"💖 <b>Доброта для {html.escape(tname)}:</b> <b>{eff}/100</b> ({src})\n"
+                f"Режим: {_kindness_label(eff)}",
+                parse_mode="HTML",
+            )
+            return
+
+        personal = await db.get_user_kindness(chat_id, user.id)
+        chat_def = await db.get_kindness(chat_id)
+        eff = personal if personal is not None else chat_def
+        src = "личная настройка" if personal is not None else f"общий уровень чата ({chat_def}/100)"
+        await message.reply(
+            f"💖 <b>Твоя доброта бота:</b> <b>{eff}/100</b> ({src})\n"
+            f"Режим: {_kindness_label(eff)}\n\n"
+            "<b>Управление (только для админов):</b>\n"
+            "• <code>/доброта @ник 80</code> (или реплаем <code>/доброта 80</code>) — доброта для юзера\n"
+            "• <code>/доброта @ник сброс</code> — вернуть юзера к общему уровню чата\n"
+            "• <code>/доброта 80</code> — доброта лично для тебя\n"
+            "• <code>/доброта чат 50</code> — общий уровень чата (<code>0..100</code>)",
+            parse_mode="HTML",
+        )
+        return
+
+    first = parts[0].strip().lower()
+    # Chat-wide default: /доброта чат <0-100>
+    if first in ("чат", "всем", "chat", "default", "all"):
+        if not await _require_admin(message, bot):
+            return
+        if len(parts) < 2:
+            chat_def = await db.get_kindness(chat_id)
+            await message.reply(
+                f"💖 <b>Общая доброта чата по умолчанию:</b> <b>{chat_def}/100</b>\n"
+                f"Режим: {_kindness_label(chat_def)}",
+                parse_mode="HTML",
+            )
+            return
+        parsed = _parse_val(parts[1])
+        if parsed is None:
+            await message.reply(
+                "💖 Укажи число от <code>0</code> до <code>100</code>, например: <code>/доброта чат 50</code>",
+                parse_mode="HTML",
+            )
+            return
+        val = await db.set_kindness(chat_id, 0 if parsed < 0 else parsed)
+        await message.reply(
+            f"💖 <b>Общая доброта чата обновлена:</b> <b>{val}/100</b>\n"
+            f"Режим: {_kindness_label(val)}",
+            parse_mode="HTML",
+        )
+        return
+
+    # Target user via @mention: /доброта @user [значение]
+    if parts[0].startswith("@"):
+        found = await db.get_user_by_username(chat_id, parts[0])
+        if not found:
+            await message.reply(f"🤷‍♂️ Не нашёл в чате пользователя {html.escape(parts[0])}.")
+            return
+        tid, tname = found
+        if len(parts) < 2:
+            personal = await db.get_user_kindness(chat_id, tid)
+            eff = await db.get_effective_kindness(chat_id, tid)
+            src = "личная настройка" if personal is not None else "общий уровень чата"
+            await message.reply(
+                f"💖 <b>Доброта для {html.escape(tname)}:</b> <b>{eff}/100</b> ({src})\n"
+                f"Режим: {_kindness_label(eff)}",
+                parse_mode="HTML",
+            )
+            return
+        if tid != user.id and not await _require_admin(message, bot):
+            return
+        parsed = _parse_val(parts[1])
+        if parsed is None:
+            await message.reply(
+                "💖 Укажи число от <code>0</code> до <code>100</code> или <code>сброс</code>.",
+                parse_mode="HTML",
+            )
+            return
+        if parsed < 0:
+            await db.set_user_kindness(chat_id, tid, None)
+            eff = await db.get_effective_kindness(chat_id, tid)
+            await message.reply(
+                f"♻️ Личная доброта для {html.escape(tname)} сброшена (теперь общий уровень чата: <b>{eff}/100</b>).",
+                parse_mode="HTML",
+            )
+        else:
+            val = await db.set_user_kindness(chat_id, tid, parsed)
+            assert val is not None
+            await message.reply(
+                f"💖 <b>Доброта для {html.escape(tname)}:</b> <b>{val}/100</b>\n"
+                f"Режим: {_kindness_label(val)}",
+                parse_mode="HTML",
+            )
+        return
+
+    # Single value: either for reply_target (admin) or for self (any user)
+    parsed = _parse_val(parts[0])
+    if parsed is None:
+        await message.reply(
+            "💖 Укажи число от <code>0</code> до <code>100</code> (или <code>сброс</code>), например: <code>/доброта 75</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if reply_target is not None:
+        if not await _require_admin(message, bot):
+            return
+        tid, tname = reply_target
+        if parsed < 0:
+            await db.set_user_kindness(chat_id, tid, None)
+            eff = await db.get_effective_kindness(chat_id, tid)
+            await message.reply(
+                f"♻️ Личная доброта для {html.escape(tname)} сброшена (теперь <b>{eff}/100</b>).",
+                parse_mode="HTML",
+            )
+        else:
+            val = await db.set_user_kindness(chat_id, tid, parsed)
+            assert val is not None
+            await message.reply(
+                f"💖 <b>Доброта для {html.escape(tname)}:</b> <b>{val}/100</b>\n"
+                f"Режим: {_kindness_label(val)}",
+                parse_mode="HTML",
+            )
+        return
+
+    if parsed < 0:
+        await db.set_user_kindness(chat_id, user.id, None)
+        eff = await db.get_effective_kindness(chat_id, user.id)
+        await message.reply(
+            f"♻️ Твоя личная настройка доброты сброшена — теперь как в чате (<b>{eff}/100</b>).",
+            parse_mode="HTML",
+        )
+    else:
+        val = await db.set_user_kindness(chat_id, user.id, parsed)
+        assert val is not None
+        await message.reply(
+            f"💖 <b>Твоя доброта бота обновлена:</b> <b>{val}/100</b>\n"
+            f"Режим: {_kindness_label(val)}",
             parse_mode="HTML",
         )
 

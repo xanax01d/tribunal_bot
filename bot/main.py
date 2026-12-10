@@ -49,6 +49,28 @@ async def _expired_titles_watcher(bot: Bot, db: Database) -> None:
             logging.debug("Expired titles watcher error: %s", exc)
 
 
+async def _embeddings_backfill_watcher(db: Database, brain: TribunalBrain) -> None:
+    """Quietly backfill semantic RAG embeddings for older chat messages."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            batch = await db.get_unembedded_messages(limit=20)
+            if not batch:
+                await asyncio.sleep(120)
+                continue
+            for msg_id, chat_id, txt in batch:
+                vec = await brain.embed_text(txt)
+                if vec:
+                    await db.save_message_embedding(msg_id, chat_id, vec)
+                await asyncio.sleep(0.25)
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logging.debug("Embeddings backfill error: %s", exc)
+            await asyncio.sleep(60)
+
+
 async def _daily_message_cleanup(db: Database) -> None:
     """Prune messages older than 24h once per day (preserving users, points, and cases)."""
     while True:
@@ -83,6 +105,7 @@ async def main() -> None:
         openrouter_api_key=settings.openrouter_api_key,
         openrouter_model=settings.openrouter_model,
     )
+    await brain.attach_and_load_stats(db)
 
     bot = Bot(token=settings.bot_token)
     dp = Dispatcher()
@@ -101,6 +124,7 @@ async def main() -> None:
 
     watcher_task = asyncio.create_task(_expired_titles_watcher(bot, db))
     cleanup_task = asyncio.create_task(_daily_message_cleanup(db))
+    backfill_task = asyncio.create_task(_embeddings_backfill_watcher(db, brain))
     try:
         await bot.set_my_commands(
             [
@@ -180,6 +204,8 @@ async def main() -> None:
     finally:
         watcher_task.cancel()
         cleanup_task.cancel()
+        backfill_task.cancel()
+        await brain.flush_stats()
         await db.close()
         await bot.session.close()
 
