@@ -479,3 +479,63 @@ async def test_ai_council_and_chat_skit() -> None:
         [{"username": "@sanya (Саня)", "text": "Ну я погнал"}],
     )
     assert skit["title"] and skit["script"]
+
+
+def test_url_reader_helpers_and_multipart_split() -> None:
+    from bot.handlers.roast import _split_reply_parts
+    from bot.llm import (
+        _extract_first_url,
+        _extract_readable_html,
+        _is_public_http_url,
+        _rewrite_tg_post_url,
+    )
+
+    assert _extract_first_url("глянь https://example.com/news, чё там?") == "https://example.com/news"
+    assert _rewrite_tg_post_url("https://t.me/durov/123") == "https://t.me/durov/123?embed=1"
+    assert _is_public_http_url("http://127.0.0.1:8080/secret") is False
+    assert _is_public_http_url("http://localhost/admin") is False
+
+    parsed = _extract_readable_html("<html><title>Новость</title><body><p>Текст поста.</p></body></html>")
+    assert "Новость" in parsed and "Текст поста." in parsed
+
+    long_msg = ("Первое длинное предложение о важном событии в чате. " * 30).strip()
+    parts = _split_reply_parts(long_msg, max_len=500)
+    assert len(parts) >= 3
+    assert all(len(p) <= 500 for p in parts)
+
+
+def test_extract_vision_target_for_gif_and_sticker() -> None:
+    from types import SimpleNamespace
+    from bot.handlers.roast import _extract_vision_target
+
+    gif_msg = SimpleNamespace(photo=None, animation=SimpleNamespace(thumbnail="gif_thumb"), sticker=None)
+    res_gif = _extract_vision_target(gif_msg)  # type: ignore[arg-type]
+    assert res_gif == ("gif_thumb", "image/jpeg", "гифка")
+    gif_no_thumb = SimpleNamespace(photo=None, animation=SimpleNamespace(thumbnail=None), sticker=None)
+    res_gif2 = _extract_vision_target(gif_no_thumb)  # type: ignore[arg-type]
+    assert res_gif2 is not None and res_gif2[1] == "video/mp4" and res_gif2[2] == "гифка"
+
+    st_msg = SimpleNamespace(
+        photo=None,
+        animation=None,
+        sticker=SimpleNamespace(thumbnail=None, is_animated=False, is_video=False, emoji="🤡"),
+    )
+    res_st = _extract_vision_target(st_msg)  # type: ignore[arg-type]
+    assert res_st is not None and res_st[1] == "image/webp" and "🤡" in res_st[2]
+
+
+def test_extract_tiktok_url() -> None:
+    from bot.handlers.roast import _extract_tiktok_url
+
+    assert _extract_tiktok_url("смотрите https://vt.tiktok.com/ZS12345/ угар") == "https://vt.tiktok.com/ZS12345/"
+    assert _extract_tiktok_url("https://www.tiktok.com/@user/video/7123456789!") == "https://www.tiktok.com/@user/video/7123456789"
+    assert _extract_tiktok_url("https://youtube.com/watch?v=1") == ""
+
+
+def test_extract_social_video_urls() -> None:
+    from bot.handlers.roast import _extract_social_video_url
+
+    assert _extract_social_video_url("глянь https://www.instagram.com/reel/ABC123/?igsh=1") == "https://www.instagram.com/reel/ABC123/?igsh=1"
+    assert _extract_social_video_url("https://youtube.com/shorts/dQw4w9WgXcQ") == "https://youtube.com/shorts/dQw4w9WgXcQ"
+    assert _extract_social_video_url("https://x.com/user/status/1234567890") == "https://x.com/user/status/1234567890"
+    assert _extract_social_video_url("https://example.com/article") == ""
