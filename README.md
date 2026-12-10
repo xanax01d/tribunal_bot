@@ -177,6 +177,17 @@ tribunal_bot/
 
 ---
 
+---
+
+## 🔒 Безопасность и приватность
+
+- **Anti-SSRF для `/ссылка`**: перед HTTP-запросом DNS/IP проверяются через `_is_public_http_url` — блокируются `private`, `loopback`, `link-local`, `reserved` и `multicast` адреса; чтение ограничено `200 КБ` и таймаутом `4.5с`.
+- **Изоляция RAG и памяти**: сообщения, векторы `message_embeddings`, досье `user_memory`, граф `user_relations` и события `user_events` изолированы по `chat_id`, а RAG-поиск в болталке дополнительно ограничен `user_id` собеседника.
+- **Защита от Prompt Injection и галлюцинаций**: входящие реплики фильтруются `_sanitize_user_input`, выдуманные `@упоминания` в `/суд`, `/разборка` и `/чтобыло` снимаются `_sanitize_hallucinated_mentions`, а ответ чистится `_sanitize_llm_reply`.
+- **Секреты и права**: токены, API-ключи и `ROOT_USER_IDS`/`ROOT_USERNAMES` хранятся исключительно в `.env` (исключён через `.gitignore`); админ-пульты (`/админка`, `/совет`, `/репорт`) вынесены в ЛС.
+
+---
+
 ## ⚙️ Настройка в `@BotFather` и права в группе
 
 1. Отключи Privacy Mode, чтобы бот видел сообщения чата (для контекста, RAG, прослушки и авто-скачивания видео):  
@@ -197,6 +208,38 @@ cp .env.example .env
 # Заполни BOT_TOKEN и ключи API в .env
 python -m bot.main
 ```
+
+<details>
+<summary><b>Деплой на VDS через systemd (автозапуск в фоне)</b></summary>
+
+Создай `/etc/systemd/system/tribunal-bot.service`:
+
+```ini
+[Unit]
+Description=Tribunal Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tribunal_bot
+ExecStart=/opt/tribunal_bot/.venv/bin/python -m bot.main
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Запуск и просмотр логов:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tribunal-bot
+sudo journalctl -u tribunal-bot -f
+```
+
+</details>
 
 ### Переменные окружения `.env`
 

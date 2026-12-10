@@ -177,6 +177,17 @@ tribunal_bot/
 
 ---
 
+---
+
+## 🔒 Security & Privacy
+
+- **Anti-SSRF for `/ссылка`**: `_is_public_http_url` resolves DNS/IP before fetching and blocks `private`, `loopback`, `link-local`, `reserved`, and `multicast` addresses; responses are capped at `200 KB` and `4.5s`.
+- **RAG & Memory Isolation**: messages, `message_embeddings`, `user_memory`, `user_relations`, and `user_events` are strictly scoped by `chat_id`, while chat RAG is additionally scoped by the interlocutor's `user_id`.
+- **Prompt-Injection & Hallucination Guards**: incoming messages pass through `_sanitize_user_input`, hallucinated `@mentions` in `/суд`, `/разборка`, and `/чтобыло` are stripped by `_sanitize_hallucinated_mentions`, and outputs are cleaned by `_sanitize_llm_reply`.
+- **Secrets & Permissions**: tokens, API keys, and `ROOT_USER_IDS`/`ROOT_USERNAMES` live only in `.env` (git-ignored); sensitive admin panels (`/админка`, `/совет`, `/репорт`) run in admin DMs.
+
+---
+
 ## ⚙️ `@BotFather` & Group Permissions
 
 1. Disable Privacy Mode so the bot can read chat messages for context, RAG, wiretap, and auto video downloads:  
@@ -197,6 +208,38 @@ cp .env.example .env
 # Fill in BOT_TOKEN and API keys in .env
 python -m bot.main
 ```
+
+<details>
+<summary><b>VDS Deployment with systemd (Background Service)</b></summary>
+
+Create `/etc/systemd/system/tribunal-bot.service`:
+
+```ini
+[Unit]
+Description=Tribunal Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tribunal_bot
+ExecStart=/opt/tribunal_bot/.venv/bin/python -m bot.main
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and tail logs:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tribunal-bot
+sudo journalctl -u tribunal-bot -f
+```
+
+</details>
 
 ### `.env` Environment Variables
 
