@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import textwrap
 import math
 import os
 import random
@@ -1273,3 +1274,102 @@ def generate_weekly_poster(
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _wrap_by_px(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_px: int) -> list[str]:
+    words = (text or "").split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if draw.textlength(cand, font=font) <= max_px:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def generate_rpg_card(
+    avatar_bytes: bytes | None,
+    display_name: str,
+    rpg_class: str,
+    level: int,
+    perk: str,
+    stats: dict[str, int],
+) -> bytes:
+    """Render an RPG character sheet card (760x520 PNG) for /класс."""
+    w, h = 760, 520
+    img = Image.new("RGB", (w, h), (18, 20, 30))
+    draw = ImageDraw.Draw(img)
+
+    draw.rectangle((12, 12, w - 12, h - 12), outline=(92, 74, 158), width=3)
+    draw.rectangle((12, 12, w - 12, 86), fill=(36, 30, 66))
+
+    f_title = _load_font(25)
+    f_sub = _load_font(20)
+    f_stat = _load_font(19)
+
+    header_txt = f"RPG-ПРОФИЛЬ: {display_name}"
+    while len(header_txt) > 16 and draw.textlength(header_txt, font=f_title) > 540:
+        header_txt = header_txt[:-2].rstrip() + "…"
+    draw.text((28, 25), header_txt, font=f_title, fill=(248, 224, 130))
+    draw.text((w - 145, 25), f"LVL {level}", font=f_title, fill=(140, 240, 180))
+
+    ava_size = 136
+    ava_x, ava_y = 32, 112
+    ava = _circle_avatar(avatar_bytes, display_name, ava_size)
+    img.paste(ava, (ava_x, ava_y), ava)
+
+    cls_txt = f"Класс: {rpg_class}"
+    while len(cls_txt) > 10 and draw.textlength(cls_txt, font=f_sub) > 520:
+        cls_txt = cls_txt[:-2].rstrip() + "…"
+    draw.text((196, 110), cls_txt, font=f_sub, fill=(235, 238, 250))
+
+    bar_colors = {
+        "Духота": (235, 110, 90),
+        "Угар": (250, 198, 72),
+        "Слив": (148, 130, 246),
+        "Харизма": (82, 214, 146),
+    }
+    y_cursor = 156
+    for stat_name in ("Духота", "Угар", "Слив", "Харизма"):
+        val = max(0, min(100, int(stats.get(stat_name, 50))))
+        draw.text((196, y_cursor), stat_name, font=f_stat, fill=(210, 216, 232))
+        bar_x, bar_y, bar_w, bar_h = 315, y_cursor + 4, 340, 18
+        draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=6, fill=(42, 46, 68))
+        fill_w = max(8, int(bar_w * (val / 100.0)))
+        draw.rounded_rectangle(
+            (bar_x, bar_y, bar_x + fill_w, bar_y + bar_h),
+            radius=6,
+            fill=bar_colors.get(stat_name, (100, 180, 255)),
+        )
+        draw.text((bar_x + bar_w + 14, y_cursor), f"{val}", font=f_stat, fill=(240, 242, 250))
+        y_cursor += 44
+
+    draw.rounded_rectangle((28, 354, w - 28, h - 28), radius=10, fill=(28, 31, 48), outline=(72, 62, 120), width=2)
+    draw.text((44, 366), "Коронная пассивка:", font=f_sub, fill=(248, 224, 130))
+
+    max_box_px = (w - 44) - 44  # 672px inside box with 16px margin each side
+    chosen_font = _load_font(18)
+    perk_lines: list[str] = []
+    for fsize in (18, 16, 14):
+        cand_font = _load_font(fsize)
+        cand_lines = _wrap_by_px(draw, perk.strip(), cand_font, max_box_px)
+        chosen_font = cand_font
+        perk_lines = cand_lines
+        if len(cand_lines) <= 3:
+            break
+    perk_lines = perk_lines[:3]
+    py = 400
+    line_step = 26 if len(perk_lines) <= 2 else 23
+    for ln in perk_lines:
+        draw.text((44, py), ln, font=chosen_font, fill=(224, 228, 242))
+        py += line_step
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
