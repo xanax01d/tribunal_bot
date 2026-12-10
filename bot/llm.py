@@ -4845,6 +4845,33 @@ class TribunalBrain:
             logger.warning("TTL memory consolidation skipped for %s: %s", author_name, exc)
         return raw
 
+    async def consolidate_relations_or_glossary(
+        self, kind: str, label: str, existing_text: str
+    ) -> str:
+        """Deduplicate and prune stale items in user_relations or chat_glossary."""
+        raw = (existing_text or "").strip()
+        if len(raw) < 120:
+            return raw
+        role = (
+            "связи участника в чате (с кем общается/спорит)"
+            if kind == "relations"
+            else "локальный словарь мемов и сленга чата"
+        )
+        sys_p = (
+            f"Ты — модуль очистки памяти чата. Перед тобой {role}.\n"
+            "Объедини дубликаты, убери явно одноразовые/устаревшие шутки и сожми до 3–5 самых актуальных пунктов в формате '• ...' (до 450 символов).\n"
+            'Верни строго JSON: {"text": "• ..."}'
+        )
+        usr_p = f"Объект: {label}\n\nТекущий текст:\n{raw}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.2)
+            cleaned = _as_text(data.get("text"))
+            if cleaned:
+                return cleaned[:550]
+        except Exception as exc:
+            logger.warning("TTL %s consolidation skipped for %s: %s", kind, label, exc)
+        return raw
+
     async def generate_clean_digest(self, messages: list[dict[str, str]]) -> str:
         """Generate a clean, structured, no-roast catchup digest of missed chat messages."""
         if not messages:

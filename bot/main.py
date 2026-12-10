@@ -89,6 +89,26 @@ async def _memory_consolidation_watcher(db: Database, brain: TribunalBrain) -> N
                         int(row["chat_id"]), int(row["user_id"]), cleaned
                     )
                 await asyncio.sleep(0.5)
+
+            for r_row in await db.get_stale_user_relations(
+                min_age_seconds=259200, min_length=150, limit=10
+            ):
+                cleaned_rel = await brain.consolidate_relations_or_glossary(
+                    "relations", str(r_row["display_name"]), str(r_row["relations"])
+                )
+                if cleaned_rel:
+                    await db.set_user_relations(
+                        int(r_row["chat_id"]), int(r_row["user_id"]), cleaned_rel
+                    )
+                await asyncio.sleep(0.5)
+
+            for g_cid, g_txt in await db.list_chat_glossaries(min_length=260):
+                cleaned_gloss = await brain.consolidate_relations_or_glossary(
+                    "glossary", f"Чат {g_cid}", g_txt
+                )
+                if cleaned_gloss:
+                    await db.set_chat_glossary(g_cid, cleaned_gloss)
+                await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             return
         except Exception as exc:

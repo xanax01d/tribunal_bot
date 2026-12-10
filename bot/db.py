@@ -2452,6 +2452,50 @@ class Database:
     async def set_chat_glossary(self, chat_id: int, glossary: str) -> None:
         await self.set_kv(f"chat_glossary:{chat_id}", (glossary or "")[:650])
 
+    async def get_stale_user_relations(
+        self, min_age_seconds: int = 259200, min_length: int = 150, limit: int = 10
+    ) -> list[dict[str, object]]:
+        """Return user_relations rows eligible for periodic TTL consolidation."""
+        cutoff = time.time() - min_age_seconds
+        cur = await self.conn.execute(
+            """
+            SELECT ur.chat_id, ur.user_id, ur.relations,
+                   COALESCE(NULLIF(u.full_name, ''), NULLIF(u.username, ''), 'Участник') AS display_name
+            FROM user_relations ur
+            LEFT JOIN users u ON u.chat_id = ur.chat_id AND u.user_id = ur.user_id
+            WHERE length(ur.relations) >= ? AND ur.updated_at > 0 AND ur.updated_at < ?
+            ORDER BY ur.updated_at ASC
+            LIMIT ?
+            """,
+            (min_length, cutoff, limit),
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "chat_id": int(r["chat_id"]),
+                "user_id": int(r["user_id"]),
+                "relations": str(r["relations"] or ""),
+                "display_name": str(r["display_name"] or "Участник"),
+            }
+            for r in rows
+        ]
+
+    async def list_chat_glossaries(self, min_length: int = 180) -> list[tuple[int, str]]:
+        """Return [(chat_id, glossary_text)] for chats with non-trivial glossaries."""
+        cur = await self.conn.execute(
+            "SELECT k, v FROM kv_store WHERE k LIKE 'chat_glossary:%' AND length(v) >= ?",
+            (min_length,),
+        )
+        out: list[tuple[int, str]] = []
+        for r in await cur.fetchall():
+            k = str(r["k"])
+            try:
+                cid = int(k.split(":", 1)[1])
+                out.append((cid, str(r["v"] or "")))
+            except Exception:
+                continue
+        return out
+
     async def get_all_chat_memories(
         self, chat_id: int, exclude_user_id: Optional[int] = None, limit: int = 8
     ) -> list[tuple[str, str]]:

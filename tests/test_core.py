@@ -759,5 +759,13 @@ async def test_rag_window_rerank_and_smart_routing(tmp_path) -> None:
         assert "window" in hits[0]
         assert "починить docker" in hits[0]["window"]
         assert "сработало" in hits[0]["window"]
+
+        await db.set_user_relations(1, 10, "• " + ("Спорит с Димой про докер. " * 7))
+        await db.conn.execute("UPDATE user_relations SET updated_at = updated_at - 432000 WHERE chat_id = 1 AND user_id = 10")
+        await db.conn.commit()
+        stale_rel = await db.get_stale_user_relations(min_age_seconds=259200, min_length=120, limit=5)
+        assert len(stale_rel) == 1
+        await db.set_chat_glossary(1, "• " + ("баян — старая шутка. " * 10))
+        assert len(await db.list_chat_glossaries(min_length=100)) == 1
     finally:
         await db.close()
