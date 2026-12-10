@@ -50,7 +50,7 @@ from bot.images import (
     generate_weekly_poster,
     quote_image_to_sticker_png,
 )
-from bot.llm import FALLBACK_TITLES, TribunalBrain, mock_parrot_text
+from bot.llm import FALLBACK_TITLES, TribunalBrain, _should_use_web_search, mock_parrot_text
 
 router = Router(name="roast")
 _POINTS_LAST_EARNED: dict[tuple[int, int], float] = {}
@@ -4546,6 +4546,22 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                 except Exception as exc:
                     logger.debug("Chat voice transcription skipped: %s", exc)
 
+            url_context = ""
+            web_context = ""
+            url_probe = f"{prompt_text}\n{quoted_text}"
+            if "http://" in url_probe.lower() or "https://" in url_probe.lower():
+                try:
+                    url_context = await batch.brain.fetch_url_preview(url_probe)
+                except Exception:
+                    url_context = ""
+            if not url_context and _should_use_web_search(prompt_text):
+                try:
+                    web_res = await batch.brain.web_search(prompt_text, max_results=5)
+                    if web_res:
+                        web_context = batch.brain.format_web_search_context(web_res)
+                except Exception:
+                    web_context = ""
+
             reply_text = await batch.brain.reply_in_chat(
                 author_name=author_name,
                 user_text=prompt_text,
@@ -4565,6 +4581,8 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                 chat_glossary=await batch.db.get_chat_glossary(chat_id),
                 active_nickname=await batch.db.get_user_active_nickname(chat_id, last_item.user_id),
                 followup_events=await batch.db.pop_due_user_events(chat_id, last_item.user_id),
+                url_context=url_context,
+                web_context=web_context,
             )
         if q_vec:
             hist = _RECENT_BOT_QA.setdefault(chat_id, [])

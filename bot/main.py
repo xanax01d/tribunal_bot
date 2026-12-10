@@ -16,7 +16,7 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 from bot.config import load_settings
 from bot.db import Database
-from bot.handlers import chaos, council, court, fun, games, roast
+from bot.handlers import assistant, chaos, council, court, fun, games, roast
 from bot.handlers.court import restore_chat_tag
 from bot.llm import TribunalBrain
 from bot.middleware import CooldownMiddleware
@@ -71,6 +71,31 @@ async def _embeddings_backfill_watcher(db: Database, brain: TribunalBrain) -> No
             await asyncio.sleep(60)
 
 
+async def _memory_consolidation_watcher(db: Database, brain: TribunalBrain) -> None:
+    """Periodically deduplicate user_memory facts and expire stale temporary events (TTL)."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            stale = await db.get_stale_user_memories(
+                min_age_seconds=259200, min_length=220, limit=10
+            )
+            for row in stale:
+                cleaned = await brain.consolidate_memory_with_ttl(
+                    author_name=str(row["display_name"]),
+                    existing_facts=str(row["facts_text"]),
+                )
+                if cleaned:
+                    await db.update_consolidated_user_memory(
+                        int(row["chat_id"]), int(row["user_id"]), cleaned
+                    )
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logging.debug("Memory TTL consolidation error: %s", exc)
+        await asyncio.sleep(21600)
+
+
 async def _daily_message_cleanup(db: Database) -> None:
     """Prune messages older than 24h once per day (preserving users, points, and cases)."""
     while True:
@@ -121,11 +146,13 @@ async def main() -> None:
     dp.include_router(games.router)
     dp.include_router(council.router)
     dp.include_router(fun.router)
+    dp.include_router(assistant.router)
     dp.include_router(roast.router)
 
     watcher_task = asyncio.create_task(_expired_titles_watcher(bot, db))
     cleanup_task = asyncio.create_task(_daily_message_cleanup(db))
     backfill_task = asyncio.create_task(_embeddings_backfill_watcher(db, brain))
+    mem_ttl_task = asyncio.create_task(_memory_consolidation_watcher(db, brain))
     try:
         await bot.set_my_commands(
             [
@@ -206,6 +233,7 @@ async def main() -> None:
         watcher_task.cancel()
         cleanup_task.cancel()
         backfill_task.cancel()
+        mem_ttl_task.cancel()
         await brain.flush_stats()
         await db.close()
         await bot.session.close()
