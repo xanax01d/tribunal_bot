@@ -222,74 +222,150 @@ async def _require_admin(message: Message, bot: Bot) -> bool:
     return True
 
 
-@router.message(Command("start", "help"))
-async def cmd_help(message: Message) -> None:
-    text = (
-        "⚖️ <b>ТРИБУНАЛ ЧАТА</b> — все команды:\n\n"
-        "<b>🔨 Суд и наказания:</b>\n"
-        "• <code>/суд</code> — завести дело с магшотом, 25с оправдания и судом присяжных\n"
+_HELP_SECTIONS: dict[str, tuple[str, str]] = {
+    "home": (
+        "⚖️ <b>ТРИБУНАЛ ЧАТА — НАВИГАТОР</b>",
+        "<blockquote>💬 Просто тегни бота или ответь реплаем — он понимает текст, фото, стикеры, гифки, голосовые, документы, ссылки и умеет сам искать в архиве и интернете.</blockquote>\n\n"
+        "<b>Выбери раздел ниже:</b>\n"
+        "• ⚖️ <b>Суд и кары</b> — суд присяжных, фактчек, полиграф, досье\n"
+        "• 🔎 <b>Ассистент и память</b> — веб-поиск, YouTube, PDF/DOCX, дайджест, память\n"
+        "• 🔥 <b>Прожарка и фан</b> — цитаты, переводы, срачи, карточки, нейро-сценки\n"
+        "• 🎮 <b>Экономика и игры</b> — дуэли, рулетка, ограбления, магазин, выписка\n"
+        "• 🛡 <b>Админка и LLM</b> — пульт, диагностика, ротация моделей, модерация",
+    ),
+    "court": (
+        "⚖️ <b>СУД, КАРЫ И ДОСЬЕ</b>",
+        "<blockquote><b>Основные команды:</b></blockquote>\n"
+        "• <code>/суд</code> — завести дело с магшотом, 25с оправдания и присяжными\n"
+        "• <code>/стопсуд</code> — принудительно закрыть зависшее заседание (адм.)\n"
         "• <code>/пиздеж</code> — переводчик с пиздабольского (реплаем)\n"
-        "• <code>/фактчек</code> — проверка фактов через поиск (реплаем или текстом)\n"
+        "• <code>/фактчек</code> — проверка утверждения через поиск\n"
         "• <code>/полиграф</code> — детектор лжи с графиком (реплаем)\n"
-        "• <code>/помиловать</code> — снять прослушку/клоуна/тег (админам)\n"
-        "• <code>/дело</code> — личное дело, ходки и баллы\n\n"
-        "<b>🤡 Прожарка и мемы:</b>\n"
-        "• <code>/справка</code> — выписка из ПНД №69 (реплаем)\n"
-        "• <code>/рожа</code> — прожарка аватарки по Vision\n"
-        "• <code>/разбор</code> — разбор любой фотки или скрина (реплаем)\n"
-        "• <code>/цитата</code> / <code>/рандом</code> — карточка «Цитаты великих людей»\n"
-        "• <code>/цитаты</code> — сохранённый цитатник чата и профиль цитат\n"
-        "• <code>/переобулся</code> — поймать на противоречии по архиву\n"
-        "• <code>/хуйня</code> — доёб с нихуя\n"
-        "• <code>/послать</code> — изощрённый посыл в случайном образе\n"
-        "• <code>/проклятие</code> — бытовое проклятие реплаем\n"
-        "• <code>/штраф</code> — квитанция ГИБДД чата\n"
-        "• <code>/эпитафия</code> — надгробная плита кента\n"
-        "• <code>/резюме</code> — карточка hh.chat | <code>/книга</code> — обложка книги\n"
-        "• <code>/паспорт</code> — PNG-паспорт гражданина чата\n"
-        "• <code>/срочно</code> — экстренный выпуск «ПЗДЦ TV»\n"
-        "• <code>/подстава</code> — скрин фейковой ночной лички\n\n"
-        "<b>🧠 Чат и нейронка:</b>\n"
-        "• <code>/summary [часы/м]</code> — пересказ чата по времени (по умолч. 1 час)\n"
-        "• <code>/атмосфера</code> — метеосводка за 100 сообщ.\n"
-        "• <code>/газета</code> — «Вечерний пиздёж» | <code>/оскар</code> — премия чата\n"
-        "• <code>/кино</code> — треш-блокбастер | <code>/анекдот</code> — анекдот про кентов\n"
-        "• <code>/срач</code> — разбор перепалки UFC | <code>/пародия</code> — клон стиля\n"
-        "• <code>/фанфик</code> — мини-ситком по последним сообщениям\n"
-        "• <code>/вброс</code> — провокация для разжигания срача в тихом чате\n"
-        "• <code>/допрос</code> — блиц-допрос из 3 каверзных вопросов (+15 б.)\n"
-        "• <code>/психотип</code> / <code>/скан</code> / <code>/таро</code> / <code>/гороскоп</code>\n"
-        "• <code>/оракул</code> / <code>/консилиум</code> / <code>/отмазка</code> / <code>/дворянин</code>\n"
-        "• <code>/стартап</code> / <code>/рецепт</code> / <code>/тост</code> / <code>/подкат</code>\n\n"
-        "<b>🔎 Ассистент, поиск и память:</b>\n"
+        "• <code>/дело</code> — личное дело, ходки и баллы\n"
+        "• <code>/помиловать</code> — снять прослушку/клоуна/тег (адм.)",
+    ),
+    "ai": (
+        "🔎 <b>АССИСТЕНТ, ПОИСК И ПАМЯТЬ</b>",
+        "<blockquote><b>Полезные LLM-инструменты:</b></blockquote>\n"
         "• <code>/найди [запрос]</code> — живой веб-поиск с ответом и ссылками\n"
         "• <code>/ссылка</code> / <code>/yt</code> — пересказ статьи, поста или YouTube-ролика\n"
         "• <code>/документ [вопрос]</code> — разбор PDF, DOCX, TXT и кода (реплаем на файл)\n"
         "• <code>/чтопропустил [N]</code> — чистый дайджест пропущенного без стёба\n"
-        "• <code>/запомни</code> / <code>/забудь</code> / <code>/память</code> — долгосрочная память\n"
-        "• <code>/переведи</code> / <code>/помирить</code> — перевод стилей и мирный договор\n"
-        "• <code>/класс</code> / <code>/трейлер</code> / <code>/совместимость</code> / <code>/конституция</code> / <code>/доверие</code> (адм.)\n\n"
-        "<b>🎮 Игры и баллы:</b>\n"
-        "• <code>/дуэль</code> (20 б.) | <code>/дебаты</code> (+30 б., адм.) | <code>/выбор</code>\n"
-        "• <code>/барабан</code> (+10 б./клик) | <code>/дилемма</code> (адм.) | <code>/лутбокс</code> (адм.)\n"
+        "• <code>/запомни [факт]</code> / <code>/забудь [слово]</code> — 2-уровневая память\n"
+        "• <code>/память</code> — досье и глубокий архив фактов участника\n"
+        "• <code>/расшифруй</code> — расшифровка голосового или кружка\n"
+        "• <code>/переведи</code> — адаптивный перевод текста и мемов с фото",
+    ),
+    "fun": (
+        "🔥 <b>ПРОЖАРКА, КАРТОЧКИ И ФАН</b>",
+        "<blockquote><b>Контент и нейро-генераторы:</b></blockquote>\n"
+        "• <code>/рожа</code> | <code>/разбор</code> — прожарка аватарки и разбор фото/скрина\n"
+        "• <code>/цитата</code> | <code>/цитаты</code> — карточка цитаты и цитатник чата\n"
+        "• <code>/переобулся</code> | <code>/срач</code> | <code>/хуйня</code> — конфликты и доёбы\n"
+        "• <code>/чтобыло</code> | <code>/сценка</code> | <code>/совет_ии</code> — хроника и 3-LLM совет\n"
+        "• <code>/помирить</code> | <code>/шип</code> | <code>/погоняло</code> — дипломатия и ЗАГС\n"
+        "• <code>/справка</code> | <code>/паспорт</code> | <code>/резюме</code> | <code>/книга</code> | <code>/штраф</code> | <code>/эпитафия</code>\n"
+        "• <code>/газета</code> | <code>/срочно</code> | <code>/подстава</code> | <code>/фанфик</code> | <code>/допрос</code>\n"
+        "• <code>/психотип</code> | <code>/таро</code> | <code>/гороскоп</code> | <code>/оракул</code> | <code>/консилиум</code>",
+    ),
+    "econ": (
+        "🎮 <b>ЭКОНОМИКА, PVP И ИГРЫ</b>",
+        "<blockquote><b>Баланс, игры и /магазин:</b></blockquote>\n"
+        "• <code>/баланс</code> | <code>/бонус</code> | <code>/выписка</code> — кошелёк, стрик и история баллов\n"
+        "• <code>/магазин</code> — перки в БД, иммунитеты, страховка 3д, VIP-магнат 7д\n"
+        "• <code>/передать</code> — перевод баллов (комиссия 5% в общак, 0% для VIP)\n"
         "• <code>/рулетка [ставка]</code> | <code>/ограбить</code> | <code>/взлом</code> (20 б.)\n"
-        "• <code>/лотерея</code> (адм.) | <code>/налог</code> (адм.) | <code>/передать</code> | <code>/магазин</code>\n"
-        "• <code>/ставка [тема]</code> — тотализатор | <code>/бонус</code> — ежедневные баллы | <code>/баланс</code> | <code>/выписка</code>\n"
-        "• <code>/общак</code> / <code>/рейд</code> — казна чата | <code>/ачивки</code> — достижения\n"
-        "• <code>/болталка</code> — вкл/выкл ответы бота на реплаи и теги (адм.)\n"
-        "• <code>/статус</code> / <code>/health</code> — статус и диагностика нейронок и БД (адм.)\n"
-        "• <code>/игнорировать</code> — тотальный игнор юзера, кроме /суд (адм.)\n"
-        "• <code>/выдать</code> / <code>/списать</code> — начислить/списать баллы (рут)\n"
-        "• <code>/амнистия</code> / <code>/наказанные</code> — снять все кары в чате (адм.)\n"
-        "• <code>/заказ</code> — награда из общака за голову кента (адм.)\n"
-        "• <code>/казнь</code> — колесо случайных кар для юзера (адм.)\n"
-        "• <code>/облава</code> — проверка молчунов за 25с со штрафом в общак (адм.)\n"
-        "• <code>/админка</code> — панель управления чатом и пульт по реплаю (адм.)\n"
-        "• <code>/разведка</code> — закрытый отчёт по чату в ЛС (адм.)\n"
-        "• <code>/логи</code> — последние строки лога сервера (рут)\n"
-        "• <code>/топ</code> | <code>/шип</code> | <code>/погоняло</code> | <code>/обещание</code> | <code>/исповедь</code> (в ЛС)"
+        "• <code>/дуэль</code> | <code>/выбор</code> | <code>/ставка</code> | <code>/ачивки</code> | <code>/топ</code>\n"
+        "• <code>/общак</code> | <code>/рейд</code> — казна чата (рейд от 100 б. в общаке)\n"
+        "• <code>/дебаты</code> | <code>/барабан</code> | <code>/дилемма</code> | <code>/лутбокс</code> | <code>/лотерея</code> (адм.)",
+    ),
+    "admin": (
+        "🛡 <b>АДМИНИСТРАЦИЯ И LLM</b>",
+        "<blockquote><b>Управление чатом и диагностика:</b></blockquote>\n"
+        "• <code>/админка</code> — пульт управления чатом/юзером в ЛС\n"
+        "• <code>/health</code> / <code>/статус</code> — диагностика БД, RAG, аптайма и моделей\n"
+        "• <code>/модель</code> | <code>/сброскд</code> | <code>/болталка</code> — настройка LLM\n"
+        "• <code>/класс</code> | <code>/трейлер</code> | <code>/совместимость</code> | <code>/конституция</code> | <code>/доверие</code>\n"
+        "• <code>/совет</code> | <code>/репорт</code> | <code>/состав</code> | <code>/разведка</code> — совет и отчёты\n"
+        "• <code>/налог</code> | <code>/заказ</code> | <code>/казнь</code> | <code>/облава</code> | <code>/амнистия</code>\n"
+        "• <code>/тихо</code> | <code>/лимит</code> | <code>/таймаут</code> | <code>/игнорировать</code> | <code>/all</code>\n"
+        "• <code>/выдать</code> | <code>/списать</code> | <code>/логи</code> (рут)",
+    ),
+}
+
+
+def _build_help_kb(owner_id: int, active: str = "home") -> InlineKeyboardMarkup:
+    if active != "home":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="⚖️ Суд", callback_data=f"help:cat:court:{owner_id}"),
+                    InlineKeyboardButton(text="🔎 Ассистент", callback_data=f"help:cat:ai:{owner_id}"),
+                    InlineKeyboardButton(text="🔥 Фан", callback_data=f"help:cat:fun:{owner_id}"),
+                ],
+                [
+                    InlineKeyboardButton(text="🎮 Экономика", callback_data=f"help:cat:econ:{owner_id}"),
+                    InlineKeyboardButton(text="🛡 Админка", callback_data=f"help:cat:admin:{owner_id}"),
+                ],
+                [
+                    InlineKeyboardButton(text="◀️ Главная", callback_data=f"help:cat:home:{owner_id}"),
+                ],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚖️ Суд и кары", callback_data=f"help:cat:court:{owner_id}"),
+                InlineKeyboardButton(text="🔎 Ассистент и память", callback_data=f"help:cat:ai:{owner_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🔥 Прожарка и фан", callback_data=f"help:cat:fun:{owner_id}"),
+                InlineKeyboardButton(text="🎮 Экономика и игры", callback_data=f"help:cat:econ:{owner_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🛡 Админка и управление LLM", callback_data=f"help:cat:admin:{owner_id}"),
+            ],
+        ]
     )
-    await message.reply(text, parse_mode="HTML")
+
+
+@router.message(Command("start", "help"))
+async def cmd_help(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else 0
+    title, body = _HELP_SECTIONS["home"]
+    await message.reply(
+        f"{title}\n\n{body}",
+        parse_mode="HTML",
+        reply_markup=_build_help_kb(uid, active="home"),
+    )
+
+
+@router.callback_query(F.data.startswith("help:cat:"))
+async def cb_help_category(callback: CallbackQuery) -> None:
+    if not callback.data or not callback.from_user or not callback.message:
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer()
+        return
+    section = parts[2]
+    try:
+        owner_id = int(parts[3])
+    except ValueError:
+        owner_id = 0
+    if owner_id and callback.from_user.id != owner_id:
+        await callback.answer("Вызови свой /help, чтобы листать разделы!", show_alert=True)
+        return
+    title, body = _HELP_SECTIONS.get(section, _HELP_SECTIONS["home"])
+    try:
+        await callback.message.edit_text(
+            f"{title}\n\n{body}",
+            parse_mode="HTML",
+            reply_markup=_build_help_kb(owner_id, active=section),
+        )
+    except Exception:
+        pass
+    await callback.answer()
 
 
 @router.message(Command("помиловать", "pardon"))
