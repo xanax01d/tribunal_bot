@@ -2470,36 +2470,6 @@ class Database:
         await self.conn.commit()
         return False
 
-    async def remove_chat_user(self, chat_id: int, user_id: int) -> None:
-        """Remove a user who left or was kicked from chat-scoped tables and caches."""
-        await self.conn.execute(
-            """
-            DELETE FROM message_embeddings
-            WHERE chat_id = ? AND msg_id IN (
-                SELECT id FROM messages WHERE chat_id = ? AND user_id = ?
-            )
-            """,
-            (chat_id, chat_id, user_id),
-        )
-        for table in (
-            "messages",
-            "user_perks",
-            "daily_chat_earnings",
-            "user_memory",
-            "user_relations",
-            "user_events",
-            "user_nicknames",
-            "users",
-        ):
-            await self.conn.execute(
-                f"DELETE FROM {table} WHERE chat_id = ? AND user_id = ?",
-                (chat_id, user_id),
-            )
-        await self.conn.commit()
-        cache: dict[tuple[int, int], str] = getattr(self, "_user_memory_cache", {})
-        cache.pop((chat_id, user_id), None)
-        self._user_memory_cache = cache
-
     async def get_stale_user_memories(
         self, min_age_seconds: int = 259200, min_length: int = 220, limit: int = 10
     ) -> list[dict[str, object]]:
@@ -3393,13 +3363,16 @@ class Database:
             "user_memory",
             "user_relations",
             "user_events",
-            "user_nicknames",
             "users",
         ):
             await self.conn.execute(
                 f"DELETE FROM {table} WHERE chat_id = ? AND user_id = ?",
                 (chat_id, user_id),
             )
+        await self.conn.execute(
+            "DELETE FROM kv_store WHERE k = ?",
+            (f"nick:{chat_id}:{user_id}",),
+        )
         await self.conn.commit()
         cache: dict[tuple[int, int], str] = getattr(self, "_user_memory_cache", {})
         cache.pop((chat_id, user_id), None)
