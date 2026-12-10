@@ -113,6 +113,8 @@
 | `/чтобыло` | `/хроника`, `/catchup` | "Chronicle of Madness" catch-up: characters, drama, best quote, and outcome |
 | `/совет_ии` | `/ai_council`, `/консилиум_ии` | Queries OpenRouter + Gemini + Groq in parallel and synthesizes verdict + clash |
 | `/сценка` | `/пьеса`, `/skit` | 5–6 line comedic parody play based on recent chat & user memories |
+| `/переведи` | `/translate`, `/tr` | Adaptive slang/idiom translator for foreign posts and meme images |
+| `/помирить` | `/мир`, `/peace` | Peace treaty with 3 comedic terms and inline sign/reject buttons |
 | `/шип` | `/ship` | Marriage certificate for two chat members (including marrying the bot) |
 | `/пиздеж` | `/перевод`, `/bs` | BS-translator into plain human speech |
 | `/полиграф` | `/polygraph` | Polygraph lie detector with lie percentage and card |
@@ -147,6 +149,8 @@
 | `/лимит`, `/таймаут`, `/тихо` | Per-user slowmode, configurable command cooldowns, and quiet hours |
 | `/доброта`, `/память` | Bot kindness level (per chat or user) and view/edit long-term memory |
 | `/разборка`, `/поиск`, `/неделя`, `/all` | Conflict breakdown, smart message search, weekly digest, and mention all |
+| `/класс`, `/трейлер` | Pillow RPG character card (4 stats) and Netflix-style daily teaser |
+| `/совместимость`, `/конституция`, `/доверие` | Pair compatibility (%), 6 unwritten chat laws & user trust score |
 | `/модель`, `/сброскд` | Live primary LLM switching and cooldown reset without SSH |
 | `/статус`, `/статус тест` | Compact dashboard: uptime, DB, LLM quality, RAG index, active models, and live ping |
 
@@ -168,6 +172,7 @@ tribunal_bot/
 │       ├── chaos.py         # Economy, /магазин, /общак, PvP commands, /таймаут, /доброта
 │       ├── games.py         # /дилемма, /барабан, /дебаты & group games
 │       ├── council.py       # /совет & /репорт in admin DMs
+│       ├── fun.py           # /переведи, /помирить, /класс, /трейлер, /совместимость, /конституция, /доверие
 │       └── roast.py         # Chatter, coalescing, Vision/Whisper, /ссылка, /tt, /чтобыло, /совет_ии, /сценка
 ├── tests/
 │   └── test_core.py         # Unit tests for DB, cards, RAG, sanitizers, streaming, URL/video
