@@ -285,3 +285,95 @@ async def cmd_health_diagnostics(
         f"<b>Модели:</b>\n" + "\n".join(model_lines)
     )
     await message.reply(text, parse_mode="HTML")
+
+
+@router.message(Command("запомни", "remember"))
+async def cmd_remember_fact(
+    message: Message, db: Database, brain: TribunalBrain
+) -> None:
+    if not message.from_user:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    reply_msg = message.reply_to_message
+    target_user = (
+        reply_msg.from_user
+        if reply_msg and reply_msg.from_user and not reply_msg.from_user.is_bot
+        else message.from_user
+    )
+    fact_text = arg or ((reply_msg.text or reply_msg.caption or "").strip() if reply_msg else "")
+    if len(fact_text) < 5:
+        await message.reply(
+            "Напиши факт после команды или ответь реплаем: <code>/запомни переехал в Питер</code>",
+            parse_mode="HTML",
+        )
+        return
+    chat_id = message.chat.id
+    await db.upsert_user(
+        chat_id, target_user.id, target_user.username or "", target_user.full_name
+    )
+    fvec = await brain.embed_text(fact_text)
+    saved = await db.save_fact_archive(chat_id, target_user.id, fact_text, vec=fvec)
+    hot = await db.get_user_memory(chat_id, target_user.id)
+    clean_fact = fact_text.strip().lstrip("•-* ").strip()[:220]
+    if clean_fact.lower() not in (hot or "").lower():
+        new_hot = f"{hot}\n• {clean_fact}".strip() if hot else f"• {clean_fact}"
+        if len(new_hot) <= 650:
+            await db.set_user_memory(chat_id, target_user.id, new_hot)
+    t_name = _display_name(target_user.username, target_user.full_name)
+    if saved:
+        await message.reply(
+            f"🧠 Запомнил про <b>{html.escape(t_name)}</b>: «{html.escape(clean_fact)}»",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f"🧠 Этот факт про <b>{html.escape(t_name)}</b> уже есть в памяти.",
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("забудь", "forget"))
+async def cmd_forget_fact(
+    message: Message, bot: Bot, db: Database
+) -> None:
+    if not message.from_user:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    kw = parts[1].strip() if len(parts) > 1 else ""
+    if len(kw) < 2:
+        await message.reply(
+            "Укажи ключевое слово факта для удаления: <code>/забудь Питер</code>",
+            parse_mode="HTML",
+        )
+        return
+    target_user = message.from_user
+    if (
+        message.reply_to_message
+        and message.reply_to_message.from_user
+        and message.reply_to_message.from_user.id != message.from_user.id
+    ):
+        allowed = is_root_user(message.from_user)
+        if not allowed and message.chat.type in ("group", "supergroup"):
+            try:
+                m = await bot.get_chat_member(message.chat.id, message.from_user.id)
+                allowed = m.status in ("administrator", "creator")
+            except Exception:
+                allowed = False
+        if not allowed:
+            await message.reply("🧹 Удалять чужие факты могут только админы.")
+            return
+        target_user = message.reply_to_message.from_user
+
+    removed = await db.delete_fact_matching(message.chat.id, target_user.id, kw)
+    t_name = _display_name(target_user.username, target_user.full_name)
+    if removed:
+        await message.reply(
+            f"🧹 Удалил <b>{removed}</b> зап. по «{html.escape(kw)}» из памяти <b>{html.escape(t_name)}</b>.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f"Не нашёл фактов с «{html.escape(kw)}» у {html.escape(t_name)}.",
+            parse_mode="HTML",
+        )

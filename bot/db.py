@@ -172,6 +172,18 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_econ_log_user
                 ON economy_log (chat_id, user_id, created_at DESC);
 
+            CREATE TABLE IF NOT EXISTS user_fact_archive (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                fact_text TEXT NOT NULL,
+                vec BLOB,
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fact_arch_user
+                ON user_fact_archive (chat_id, user_id, id DESC);
+
             CREATE TABLE IF NOT EXISTS cases (
                 case_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -3540,6 +3552,7 @@ class Database:
             "user_perks",
             "daily_chat_earnings",
             "economy_log",
+            "user_fact_archive",
             "user_memory",
             "user_relations",
             "user_events",
@@ -3666,3 +3679,113 @@ class Database:
         )
         rows = await cur.fetchall()
         return [(int(r["chat_id"]), int(r["user_id"]), str(r["lbl"] or r["user_id"])) for r in rows]
+
+    async def save_fact_archive(
+        self,
+        chat_id: int,
+        user_id: int,
+        fact_text: str,
+        vec: Optional[list[float]] = None,
+    ) -> bool:
+        """Archive a durable user fact with optional embedding vector, deduplicating exact matches."""
+        clean = (fact_text or "").strip().lstrip("•-* ").strip()[:240]
+        if len(clean) < 5:
+            return False
+        cur = await self.conn.execute(
+            "SELECT 1 FROM user_fact_archive WHERE chat_id = ? AND user_id = ? AND LOWER(fact_text) = LOWER(?) LIMIT 1",
+            (chat_id, user_id, clean),
+        )
+        if await cur.fetchone():
+            return False
+        blob = array("f", vec).tobytes() if vec else None
+        await self.conn.execute(
+            """
+            INSERT INTO user_fact_archive (chat_id, user_id, fact_text, vec, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chat_id, user_id, clean, blob, time.time()),
+        )
+        await self.conn.commit()
+        return True
+
+    async def search_fact_archive(
+        self,
+        chat_id: int,
+        user_id: int,
+        query_vec: Optional[list[float]] = None,
+        limit: int = 3,
+        min_sim: float = 0.40,
+    ) -> list[str]:
+        """Search deep user fact archive semantically, or return recent facts when query_vec is None."""
+        cur = await self.conn.execute(
+            """
+            SELECT fact_text, vec, created_at
+            FROM user_fact_archive
+            WHERE chat_id = ? AND user_id = ?
+            ORDER BY id DESC
+            LIMIT 120
+            """,
+            (chat_id, user_id),
+        )
+        rows = await cur.fetchall()
+        if not rows:
+            return []
+        if not query_vec:
+            return [str(r["fact_text"]) for r in rows[:limit]]
+        q_norm = math.sqrt(sum(x * x for x in query_vec))
+        if q_norm <= 1e-9:
+            return [str(r["fact_text"]) for r in rows[:limit]]
+        q_len = len(query_vec)
+        scored: list[tuple[float, str]] = []
+        for r in rows:
+            raw_blob = r["vec"]
+            if not raw_blob:
+                continue
+            v = array("f")
+            v.frombytes(raw_blob)
+            if len(v) != q_len:
+                continue
+            v_norm = math.sqrt(sum(x * x for x in v))
+            if v_norm <= 1e-9:
+                continue
+            sim = sum(a * b for a, b in zip(query_vec, v)) / (q_norm * v_norm)
+            if sim >= min_sim:
+                scored.append((sim, str(r["fact_text"])))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [t for _, t in scored[:limit]]
+
+    async def get_fact_archive_list(
+        self, chat_id: int, user_id: int, limit: int = 20
+    ) -> list[str]:
+        cur = await self.conn.execute(
+            "SELECT fact_text FROM user_fact_archive WHERE chat_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, user_id, limit),
+        )
+        return [str(r["fact_text"]) for r in await cur.fetchall()]
+
+    async def delete_fact_matching(
+        self, chat_id: int, user_id: int, keyword: str
+    ) -> int:
+        """Delete matching facts from both user_fact_archive and user_memory hot profile."""
+        kw = (keyword or "").strip().lower()
+        if not kw:
+            return 0
+        cur = await self.conn.execute(
+            "SELECT id, fact_text FROM user_fact_archive WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        del_ids = [int(r["id"]) for r in await cur.fetchall() if kw in str(r["fact_text"] or "").lower()]
+        if del_ids:
+            ph = ",".join("?" for _ in del_ids)
+            await self.conn.execute(f"DELETE FROM user_fact_archive WHERE id IN ({ph})", del_ids)
+
+        removed = len(del_ids)
+        hot = await self.get_user_memory(chat_id, user_id)
+        if hot:
+            lines = [ln for ln in hot.splitlines() if ln.strip()]
+            kept = [ln for ln in lines if kw not in ln.lower()]
+            if len(kept) < len(lines):
+                removed += len(lines) - len(kept)
+                await self.set_user_memory(chat_id, user_id, "\n".join(kept))
+        await self.conn.commit()
+        return removed

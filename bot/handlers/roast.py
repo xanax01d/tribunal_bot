@@ -1808,6 +1808,11 @@ async def _refresh_user_memory_bg(
         )
         if updated and updated != existing:
             await db.set_user_memory(chat_id, user_id, updated)
+            for raw_line in updated.splitlines():
+                fact_item = raw_line.strip().lstrip("•-* ").strip()
+                if len(fact_item) >= 8:
+                    fvec = await brain.embed_text(fact_item)
+                    await db.save_fact_archive(chat_id, user_id, fact_item, vec=fvec)
         if updated_rel and updated_rel != existing_rel:
             await db.set_user_relations(chat_id, user_id, updated_rel)
         return updated
@@ -1867,15 +1872,22 @@ async def cmd_user_memory(
         return
 
     facts = await db.get_user_memory(chat_id, target_id)
-    if not facts:
+    deep_list = await db.get_fact_archive_list(chat_id, target_id, limit=15)
+    if not facts and not deep_list:
         await message.reply(
             f"🧠 Про {html.escape(target_name)} пока ничего не записано в долгосрочную память "
             f"(обновляется каждые 25 сообщений или командой <code>/память @ник обновить</code>).",
             parse_mode="HTML",
         )
         return
+    body = html.escape(facts) if facts else "<i>(основной профиль пуст)</i>"
+    extra_arch = [f for f in deep_list if f.lower() not in (facts or "").lower()]
+    if extra_arch:
+        body += "\n\n🗄 <b>Глубокий архив фактов:</b>\n" + "\n".join(
+            f"• {html.escape(f)}" for f in extra_arch[:8]
+        )
     await message.reply(
-        f"🧠 <b>Долгосрочная память про {html.escape(target_name)}:</b>\n\n{html.escape(facts)}",
+        f"🧠 <b>Долгосрочная память про {html.escape(target_name)}:</b>\n\n{body}",
         parse_mode="HTML",
     )
 
@@ -3403,6 +3415,11 @@ async def _refresh_user_memory_bg(
         )
         if updated and updated != existing:
             await db.set_user_memory(chat_id, user_id, updated)
+            for raw_line in updated.splitlines():
+                fact_item = raw_line.strip().lstrip("•-* ").strip()
+                if len(fact_item) >= 8:
+                    fvec = await brain.embed_text(fact_item)
+                    await db.save_fact_archive(chat_id, user_id, fact_item, vec=fvec)
         if updated_rel and updated_rel != existing_rel:
             await db.set_user_relations(chat_id, user_id, updated_rel)
         return updated
@@ -3462,15 +3479,22 @@ async def cmd_user_memory(
         return
 
     facts = await db.get_user_memory(chat_id, target_id)
-    if not facts:
+    deep_list = await db.get_fact_archive_list(chat_id, target_id, limit=15)
+    if not facts and not deep_list:
         await message.reply(
             f"🧠 Про {html.escape(target_name)} пока ничего не записано в долгосрочную память "
             f"(обновляется каждые 25 сообщений или командой <code>/память @ник обновить</code>).",
             parse_mode="HTML",
         )
         return
+    body = html.escape(facts) if facts else "<i>(основной профиль пуст)</i>"
+    extra_arch = [f for f in deep_list if f.lower() not in (facts or "").lower()]
+    if extra_arch:
+        body += "\n\n🗄 <b>Глубокий архив фактов:</b>\n" + "\n".join(
+            f"• {html.escape(f)}" for f in extra_arch[:8]
+        )
     await message.reply(
-        f"🧠 <b>Долгосрочная память про {html.escape(target_name)}:</b>\n\n{html.escape(facts)}",
+        f"🧠 <b>Долгосрочная память про {html.escape(target_name)}:</b>\n\n{body}",
         parse_mode="HTML",
     )
 
@@ -4492,6 +4516,15 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
             q_vec = await batch.brain.embed_text(prompt_text)
             repeat_note = _detect_semantic_repeat(chat_id, q_vec, time.time())
             if q_vec:
+                deep_hits = await batch.db.search_fact_archive(
+                    chat_id, last_item.user_id, q_vec, limit=3
+                )
+                extra_deep = [
+                    df for df in deep_hits if df.lower() not in (memory_facts or "").lower()
+                ]
+                if extra_deep:
+                    deep_blk = "Архивные факты:\n" + "\n".join(f"• {df}" for df in extra_deep)
+                    memory_facts = f"{memory_facts}\n\n{deep_blk}".strip() if memory_facts else deep_blk
                 for hit in await batch.db.search_semantic_archive(
                     chat_id,
                     q_vec,
@@ -4668,6 +4701,10 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                         parts.append(f"Кличка: {nick}")
                     if mem:
                         parts.append(f"Факты:\n{mem}")
+                    arch_facts = await batch.db.get_fact_archive_list(chat_id, prof.user_id, limit=6)
+                    extra_arch = [af for af in arch_facts if af.lower() not in (mem or "").lower()]
+                    if extra_arch:
+                        parts.append("Архивные факты:\n" + "\n".join(f"• {af}" for af in extra_arch[:4]))
                     if rel:
                         parts.append(f"Связи:\n{rel}")
                     return "\n".join(parts)

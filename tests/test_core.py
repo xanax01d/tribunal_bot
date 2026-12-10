@@ -831,3 +831,25 @@ async def test_react_tool_use_and_user_lookup(tmp_path) -> None:
     assert calls == [("get_dossier", "Саня")]
     assert len(prompts_seen) == 2 and "Досье Саня: баллы 200" in prompts_seen[1]
     assert "У Сани 200 баллов" in ans
+
+
+@pytest.mark.asyncio
+async def test_deep_fact_archive_and_forget(tmp_path) -> None:
+    db = Database(str(tmp_path / "test_deep_mem.db"))
+    await db.connect()
+    try:
+        await db.upsert_user(1, 10, "sanya", "Саня")
+        assert await db.save_fact_archive(1, 10, "Переехал в Питер", vec=[1.0, 0.0, 0.0]) is True
+        assert await db.save_fact_archive(1, 10, "Переехал в Питер", vec=[1.0, 0.0, 0.0]) is False
+        assert await db.save_fact_archive(1, 10, "Любит эспрессо", vec=[0.0, 1.0, 0.0]) is True
+
+        hits = await db.search_fact_archive(1, 10, query_vec=[0.9, 0.1, 0.0], limit=2, min_sim=0.5)
+        assert hits == ["Переехал в Питер"]
+
+        await db.set_user_memory(1, 10, "• Переехал в Питер\n• Работает в IT")
+        removed = await db.delete_fact_matching(1, 10, "Питер")
+        assert removed == 2
+        assert "Питер" not in await db.get_user_memory(1, 10)
+        assert await db.get_fact_archive_list(1, 10) == ["Любит эспрессо"]
+    finally:
+        await db.close()
