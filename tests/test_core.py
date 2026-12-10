@@ -563,3 +563,83 @@ async def test_fun_7_features_fallbacks_and_rpg_card() -> None:
     png = generate_rpg_card(None, "Саня", rpg["rpg_class"], int(rpg["level"]), rpg["perk"], rpg["stats"])
     img = Image.open(io.BytesIO(png))
     assert img.size == (760, 520)
+
+
+def test_web_search_helpers_and_youtube_id() -> None:
+    from bot.llm import (
+        _extract_youtube_video_id,
+        _parse_ddg_html_results,
+        _should_use_web_search,
+    )
+
+    assert _should_use_web_search("сколько сейчас стоит биткоин?") is True
+    assert _should_use_web_search("погода в Москве сегодня?") is True
+    assert _should_use_web_search("ку") is False
+
+    assert _extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert _extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?t=42") == "dQw4w9WgXcQ"
+    assert _extract_youtube_video_id("https://youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert _extract_youtube_video_id("перескажи https://youtu.be/dQw4w9WgXcQ по делу") == "dQw4w9WgXcQ"
+    assert _extract_youtube_video_id("https://example.com/video") == ""
+
+    sample_ddg = (
+        '<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fbtc">BTC Price</a>'
+        '<a class="result__snippet">Bitcoin is $95,000 today.</a>'
+    )
+    parsed = _parse_ddg_html_results(sample_ddg, max_results=3)
+    assert len(parsed) == 1
+    assert parsed[0]["url"] == "https://example.com/btc"
+    assert parsed[0]["title"] == "BTC Price"
+    assert "95,000" in parsed[0]["snippet"]
+
+
+def test_extract_text_from_document_txt_html_and_docx() -> None:
+    import zipfile
+    from bot.llm import extract_text_from_document
+
+    assert extract_text_from_document("Привет мир".encode("utf-8"), "note.txt") == "Привет мир"
+    html_out = extract_text_from_document(b"<html><body><h1>Title</h1><p>Body text</p></body></html>", "page.html")
+    assert "Title" in html_out and "Body text" in html_out
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Договор аренды</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Срок 12 месяцев</w:t></w:r></w:p></w:body></w:document>",
+        )
+    docx_out = extract_text_from_document(buf.getvalue(), "contract.docx")
+    assert "Договор аренды" in docx_out and "Срок 12 месяцев" in docx_out
+
+
+@pytest.mark.asyncio
+async def test_db_stale_memory_and_clean_digest(tmp_path) -> None:
+    db = Database(str(tmp_path / "test_ttl.db"))
+    await db.connect()
+    try:
+        await db.upsert_user(1, 10, "sanya", "Саня")
+        long_facts = "• " + ("Факт про работу и хобби и старый экзамен. " * 8)
+        await db.set_user_memory(1, 10, long_facts)
+        # Age updated_at by 5 days
+        await db.conn.execute(
+            "UPDATE user_memory SET updated_at = updated_at - 432000 WHERE chat_id = 1 AND user_id = 10"
+        )
+        await db.conn.commit()
+
+        stale = await db.get_stale_user_memories(min_age_seconds=259200, min_length=150, limit=5)
+        assert len(stale) == 1
+        assert stale[0]["user_id"] == 10
+        assert stale[0]["display_name"] == "Саня"
+
+        await db.update_consolidated_user_memory(1, 10, "• Работает в IT\n• Любит кофе")
+        assert await db.get_user_memory(1, 10) == "• Работает в IT\n• Любит кофе"
+    finally:
+        await db.close()
+
+    brain = TribunalBrain(api_key="")
+    empty_digest = await brain.generate_clean_digest([])
+    assert "ничего не пропустил" in empty_digest
+    same_short = await brain.consolidate_memory_with_ttl("Саня", "• Короткий факт")
+    assert same_short == "• Короткий факт"
