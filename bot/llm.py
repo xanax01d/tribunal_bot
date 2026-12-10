@@ -3870,7 +3870,13 @@ class TribunalBrain:
     def _nick_only(raw_author: str) -> str:
         s = (raw_author or "").strip()
         m_nick = re.match(r"^@[A-Za-z0-9_]+\s+\((.+)\)$", s)
-        return m_nick.group(1).strip() if m_nick else s
+        if m_nick:
+            return m_nick.group(1).strip()
+        return s.lstrip("@") if s.startswith("@") else s
+
+    @staticmethod
+    def _clean_nick_text(text: str) -> str:
+        return re.sub(r"@[A-Za-z0-9_]+\s+\(([^)]+)\)", r"\1", text or "")
 
     async def council_of_three_llms(
         self, question: str, chat_context: list[dict[str, str]]
@@ -3966,7 +3972,7 @@ class TribunalBrain:
                 "moral": "Занавес.",
             }
         chat_block = "\n".join(
-            f"{self._nick_only(m['username'])}: {m['text'][:200]}" for m in recent_messages[-40:]
+            f"{self._nick_only(m['username'])}: {self._clean_nick_text(m['text'][:200])}" for m in recent_messages[-40:]
         )
         chars_block = (
             "\n".join(f"- {self._nick_only(n)}: {f[:220]}" for n, f in participants_info[:4])
@@ -4003,6 +4009,261 @@ class TribunalBrain:
             "moral": "Занавес.",
         }
 
+    async def translate_adaptive(
+        self,
+        text: str = "",
+        image_bytes: Optional[bytes] = None,
+        mime_type: str = "image/jpeg",
+    ) -> str:
+        """Translate foreign text or meme image into lively, idiomatic Russian."""
+        if image_bytes:
+            prompt = (
+                "Переведи весь иностранный текст с этой картинки/мема на живой, естественный русский язык "
+                "с сохранением юмора и сленга. Если текста мало — кратко поясни суть шутки.\n"
+                'Верни строго JSON: {"translation": "..."}'
+            )
+            parsed = await self._ask_vision_json(prompt, image_bytes, mime_type=mime_type)
+            tr = _sanitize_llm_reply(_as_text(parsed.get("translation")))
+            if tr:
+                return tr
+            return "Не удалось разобрать текст на картинке."
+        s = (text or "").strip()
+        if not s:
+            return "Нечего переводить."
+        sys_p = (
+            "Ты — крутой переводчик-адаптатор. Переведи текст на живой, естественный русский с сохранением сленга, "
+            "мемов и интонации (не сухо по словарю).\n"
+            'Верни строго JSON: {"translation": "..."}'
+        )
+        usr_p = f"Текст для перевода:\n{s[:1500]}"
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.55)
+            tr = _sanitize_llm_reply(_as_text(d.get("translation")))
+            if tr:
+                return tr
+        except Exception as exc:
+            logger.warning("Adaptive translate fallback used: %s", exc)
+        return "Переводчик временно на перекуре."
+
+    async def generate_peace_treaty(
+        self, user_a: str, user_b: str, recent_messages: list[dict[str, str]]
+    ) -> dict[str, str]:
+        """Generate a comedic peace treaty with 3 terms between two chat users."""
+        a = self._nick_only(user_a)
+        b = self._nick_only(user_b)
+        chat_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {m['text'][:180]}" for m in recent_messages[-30:]
+        ) or "Тишина."
+        sys_p = (
+            f"Ты — абсурдный, но смешной дипломат-миротворец в Telegram-чате. Между {a} и {b} возник спор.\n"
+            "Составь мирный договор строго в JSON:\n"
+            '{"reason": "из-за чего сыр-бор (1 короткое предложение)", '
+            '"terms": "• условие 1\n• условие 2\n• условие 3", '
+            '"penalty": "что будет за нарушение мира (1 короткое предложение)"}'
+        )
+        usr_p = f"Стороны: {a} и {b}\n\nКонтекст чата:\n{chat_block}"
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.65)
+            reason = _sanitize_llm_reply(_as_text(d.get("reason")))
+            terms = _sanitize_llm_reply(_as_text(d.get("terms")))
+            penalty = _sanitize_llm_reply(_as_text(d.get("penalty")))
+            if reason and terms:
+                return {
+                    "reason": reason,
+                    "terms": terms,
+                    "penalty": penalty or "Автоматический /суд без права на адвоката.",
+                }
+        except Exception as exc:
+            logger.warning("Peace treaty fallback used: %s", exc)
+        return {
+            "reason": f"Оба ({a} и {b}) упёрлись рогом и не хотят уступать.",
+            "terms": "• Выпить чаю и закрыть тему\n• Не тегать друг друга 10 минут\n• Признать, что виноват понедельник",
+            "penalty": "Штраф 20 баллов в общак и внеочередной /суд.",
+        }
+
+    async def generate_rpg_class(
+        self, user_name: str, memory_facts: str, quotes: list[str]
+    ) -> dict[str, Any]:
+        """Assign an RPG class, level, perk, and 4 stats based on user memory & quotes."""
+        nick = self._nick_only(user_name)
+        q_block = "\n".join(f'- "{q[:160]}"' for q in quotes[:10]) or "Цитат пока мало."
+        mem_block = memory_facts.strip() or "Данных в досье немного."
+        sys_p = (
+            "Ты — гейммастер и сатирик в Telegram-чате. На основе досье и цитат участника придумай ему смешной RPG-класс в этом чате.\n"
+            "Верни строго JSON:\n"
+            '{"rpg_class": "класс из 2-4 слов (например Паладин духоты)", '
+            '"level": 42, '
+            '"perk": "коронная пассивка (1 короткое предложение)", '
+            '"stats": {"Духота": 50, "Угар": 75, "Слив": 30, "Харизма": 65}}'
+        )
+        usr_p = f"Участник: {nick}\n\nДосье:\n{mem_block}\n\nЦитаты:\n{q_block}"
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.7)
+            cls_name = _sanitize_llm_reply(_as_text(d.get("rpg_class")))[:40]
+            lvl = max(1, min(99, int(d.get("level") or 15)))
+            perk = _sanitize_llm_reply(_as_text(d.get("perk")))[:180]
+            raw_st = d.get("stats") if isinstance(d.get("stats"), dict) else {}
+            stats = {
+                k: max(5, min(100, int(raw_st.get(k, 50) or 50)))
+                for k in ("Духота", "Угар", "Слив", "Харизма")
+            }
+            if cls_name and perk:
+                return {"rpg_class": cls_name, "level": lvl, "perk": perk, "stats": stats}
+        except Exception as exc:
+            logger.warning("RPG class fallback used: %s", exc)
+        return {
+            "rpg_class": "Бродячий флудер",
+            "level": 12,
+            "perk": "Появляется в чате ровно тогда, когда все уже всё решили.",
+            "stats": {"Духота": 45, "Угар": 65, "Слив": 50, "Харизма": 60},
+        }
+
+    async def generate_netflix_trailer(
+        self, chat_title: str, messages: list[dict[str, str]]
+    ) -> dict[str, str]:
+        """Turn the last ~60 chat messages into a dramatic Netflix-style series teaser."""
+        chat_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {self._clean_nick_text(m['text'][:180])}" for m in messages[-60:]
+        ) or "Тишина."
+        sys_p = (
+            "Ты — шоураннер и копирайтер Netflix. Преврати сегодняшнюю переписку чата в пафосный тизер нового сериала.\n"
+            "Называй актёров их реальными никами из переписки (без @username).\n"
+            "Верни строго JSON:\n"
+            '{"title": "киношное название (до 45 символов)", '
+            '"genre": "жанр (например: Триллер / Комедия абсурда)", '
+            '"tagline": "пафосный слоган (1 строка)", '
+            '"cast": "2-3 главных героя (Ник — роль)", '
+            '"synopsis": "завязка сюжета по реальным темам чата (2-3 предложения)", '
+            '"rating": "оценка критиков (например: 9.1/10 — Невозможно оторваться)"}'
+        )
+        usr_p = f"Чат: {chat_title}\n\nПереписка:\n{chat_block}"
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.7)
+            title = _sanitize_llm_reply(_as_text(d.get("title")))
+            synopsis = _sanitize_llm_reply(_as_text(d.get("synopsis")))
+            if title and synopsis:
+                return {
+                    "title": title,
+                    "genre": _sanitize_llm_reply(_as_text(d.get("genre"))) or "Криминальная комедия",
+                    "tagline": _sanitize_llm_reply(_as_text(d.get("tagline"))) or "Никто не уйдёт без приговора.",
+                    "cast": _sanitize_llm_reply(_as_text(d.get("cast"))) or "Весь состав чата",
+                    "synopsis": synopsis,
+                    "rating": _sanitize_llm_reply(_as_text(d.get("rating"))) or "8.7/10 — Выбор присяжных",
+                }
+        except Exception as exc:
+            logger.warning("Trailer fallback used: %s", exc)
+        return {
+            "title": f"Хроники «{chat_title}»",
+            "genre": "Комедия абсурда",
+            "tagline": "Один чат. Ноль тормозов.",
+            "cast": "Участники чата в роли самих себя",
+            "synopsis": "Обычный день превратился в череду споров, гифок и внезапных приговоров.",
+            "rating": "8.5/10",
+        }
+
+    async def analyze_compatibility(
+        self,
+        user_a: str,
+        user_b: str,
+        mem_a: str,
+        mem_b: str,
+        rel_a: str,
+        rel_b: str,
+        messages: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Analyze chat compatibility (bromance vs rivalry) between two participants."""
+        a = self._nick_only(user_a)
+        b = self._nick_only(user_b)
+        chat_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {m['text'][:160]}" for m in messages[-40:]
+        ) or "Нет свежих сообщений."
+        sys_p = (
+            "Ты — аналитик отношений в Telegram-чате. Оцени совместимость двух участников (броманс vs заклятая вражда) "
+            "по их досье, связям и переписке.\n"
+            'Верни строго JSON: {"percent": 73, "label": "короткий статус пары (2-4 слова)", "verdict": "2-3 живых предложения разбора"}'
+        )
+        usr_p = (
+            f"Участник 1: {a}\nДосье: {mem_a or 'нет'}\nСвязи: {rel_a or 'нет'}\n\n"
+            f"Участник 2: {b}\nДосье: {mem_b or 'нет'}\nСвязи: {rel_b or 'нет'}\n\n"
+            f"Недавний чат:\n{chat_block}"
+        )
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.6)
+            pct = max(0, min(100, int(d.get("percent") or 50)))
+            label = _sanitize_llm_reply(_as_text(d.get("label")))
+            verdict = _sanitize_llm_reply(_as_text(d.get("verdict")))
+            if label and verdict:
+                return {"percent": pct, "label": label, "verdict": verdict}
+        except Exception as exc:
+            logger.warning("Compatibility fallback used: %s", exc)
+        return {
+            "percent": 64,
+            "label": "Боевое перемирие",
+            "verdict": f"{a} и {b} периодически подкалывают друг друга, но без взаимного срача в чате было бы скучно.",
+        }
+
+    async def generate_chat_constitution(
+        self, chat_title: str, glossary: str, recent_messages: list[dict[str, str]]
+    ) -> str:
+        """Generate 5-7 unwritten laws of the chat based on lore and behavior."""
+        chat_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {self._clean_nick_text(m['text'][:160])}" for m in recent_messages[-50:]
+        ) or "Сообщений мало."
+        sys_p = (
+            "Ты — верховный законодатель Telegram-чата. На основе локального сленга/мемов и переписки "
+            "сформулируй 6 смешных, но метких «негласных законов» именно этого чата (нумерованным списком 1..6, по 1 короткому предложению).\n"
+            'Верни строго JSON: {"laws": "1. ...\n2. ..."}'
+        )
+        usr_p = f"Чат: {chat_title}\n\nЛокальный лор:\n{self._clean_nick_text(glossary) or 'пока пусто'}\n\nПереписка:\n{chat_block}"
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.6)
+            laws = _sanitize_llm_reply(_as_text(d.get("laws")))
+            if laws:
+                return laws
+        except Exception as exc:
+            logger.warning("Constitution fallback used: %s", exc)
+        return "1. Кто первый заснул на работе — того и судят.\n2. Без пруфов в чат не заходить.\n3. Любая гифка считается аргументом."
+
+    async def analyze_trust_index(
+        self,
+        user_name: str,
+        convictions: int,
+        bs_caught: int,
+        quotes: list[str],
+        memory_facts: str,
+    ) -> dict[str, Any]:
+        """Compute a user's credibility/trust index from trials, BS catches, and quotes."""
+        nick = self._nick_only(user_name)
+        q_block = "\n".join(f'- "{q[:150]}"' for q in quotes[:8]) or "Цитат нет."
+        sys_p = (
+            "Ты — скоринг-агентство доверия в Telegram-чате. Оцени, насколько можно верить словам участника "
+            "с учётом его судимостей, пойманного пиздежа и цитат.\n"
+            'Верни строго JSON: {"score": 45, "verdict": "2-3 коротких предложения с вердиктом", "advice": "1 короткий совет (брать ли в долг/верить на слово)"}'
+        )
+        usr_p = (
+            f"Участник: {nick}\nСудимостей: {convictions} | Пойман на пиздеже: {bs_caught}\n"
+            f"Досье: {memory_facts or 'нет'}\nЦитаты:\n{q_block}"
+        )
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.5)
+            score = max(0, min(100, int(d.get("score") or 50)))
+            verdict = _sanitize_llm_reply(_as_text(d.get("verdict")))
+            advice = _sanitize_llm_reply(_as_text(d.get("advice")))
+            if verdict:
+                return {
+                    "score": score,
+                    "verdict": verdict,
+                    "advice": advice or "Верить только под расписку и два скриншота.",
+                }
+        except Exception as exc:
+            logger.warning("Trust index fallback used: %s", exc)
+        base = max(5, min(95, 80 - convictions * 8 - bs_caught * 5))
+        return {
+            "score": base,
+            "verdict": f"У {nick} за плечами {convictions} судимостей и {bs_caught} срабатываний переводчика пиздежа.",
+            "advice": "Доверяй, но проси голосовое подтверждение.",
+        }
+
     async def generate_chronicle(
         self, chat_title: str, messages: list[dict[str, str]]
     ) -> dict[str, str]:
@@ -4023,7 +4284,7 @@ class TribunalBrain:
             return s
 
         chat_block = "\n".join(
-            f"{_nick_only(m['username'])}: {m['text'][:240]}" for m in messages[-120:]
+            f"{_nick_only(m['username'])}: {self._clean_nick_text(m['text'][:240])}" for m in messages[-120:]
         )
         system_prompt = (
             "Ты — летописец и саркастический хронист Telegram-чата. "
@@ -4072,7 +4333,7 @@ class TribunalBrain:
         if not recent_messages:
             return existing_summary, existing_glossary
         chat_block = "\n".join(
-            f"{m['username']}: {m['text']}" for m in recent_messages[-35:]
+            f"{self._nick_only(m['username'])}: {self._clean_nick_text(m['text'])}" for m in recent_messages[-35:]
         )
         prev_block = existing_summary.strip() or "Пока без предыстории."
         prev_gloss = existing_glossary.strip() or "Пока пусто."
