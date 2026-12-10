@@ -2243,7 +2243,7 @@ class Database:
         cur = await self.conn.execute(
             """
             SELECT um.chat_id, um.user_id, um.facts_text, um.updated_at,
-                   COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Участник') AS display_name
+                   COALESCE(NULLIF(u.full_name, ''), NULLIF(u.username, ''), 'Участник') AS display_name
             FROM user_memory um
             LEFT JOIN users u ON u.chat_id = um.chat_id AND u.user_id = um.user_id
             WHERE length(um.facts_text) >= ? AND um.updated_at > 0 AND um.updated_at < ?
