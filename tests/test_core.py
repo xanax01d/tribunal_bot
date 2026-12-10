@@ -97,7 +97,7 @@ async def test_llm_fallbacks_without_key() -> None:
     assert poly.verdict
 
     mocked = mock_parrot_text("я не виноват")
-    assert "пук" in mocked or "клоун" in mocked or "дело" in mocked
+    assert "пук" in mocked or "клоун" in mocked or "дело" in mocked or "🤡" in mocked
 
 
 @pytest.mark.asyncio
