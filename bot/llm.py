@@ -9,10 +9,12 @@ import logging
 import random
 import re
 import ssl
+from datetime import datetime
 import time
+from zoneinfo import ZoneInfo
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
 import certifi
@@ -402,6 +404,96 @@ def _sanitize_hallucinated_mentions(text: str, allowed_source: str) -> str:
         return handle
 
     return re.sub(r"@([A-Za-z0-9_]{3,})", _repl, s)
+
+
+def _extract_partial_json_reply(buf: str) -> str:
+    """Incrementally extract the 'reply' string from a streaming JSON buffer."""
+    m = re.search(r'"reply"\s*:\s*"', buf)
+    if not m:
+        return ""
+    i = m.end()
+    out: list[str] = []
+    n = len(buf)
+    while i < n:
+        ch = buf[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            nxt = buf[i + 1]
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append(" ")
+            elif nxt in ('"', "\\", "/"):
+                out.append(nxt)
+            else:
+                out.append(nxt)
+            i += 2
+            continue
+        if ch == '"':
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out).strip()
+
+
+_TROLL_TONE_RE = re.compile(
+    r"(?:хуй|пизд|бля|нахуй|ебан|дебил|тупой|клоун|пес|пёс|соси|даун|лох|мудак|чмо|заткнись)",
+    flags=re.IGNORECASE,
+)
+
+
+_MSK_TZ = ZoneInfo("Europe/Moscow")
+_RU_WEEKDAYS = (
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+
+
+def _current_time_context(now_dt: Optional[datetime] = None) -> str:
+    """Return compact Russian weekday/time-of-day string in MSK."""
+    dt = now_dt or datetime.now(_MSK_TZ)
+    wd = _RU_WEEKDAYS[dt.weekday()]
+    h = dt.hour
+    if 0 <= h < 6:
+        part = "глубокая ночь"
+    elif 6 <= h < 12:
+        part = "утро"
+    elif 12 <= h < 18:
+        part = "день"
+    else:
+        part = "вечер"
+    return f"Сейчас: {wd}, {dt.strftime('%H:%M')} МСК ({part})"
+
+
+def _choose_reply_length_hint(user_text: str) -> str:
+    """Adjust target verbosity based on prompt complexity."""
+    s = (user_text or "").strip()
+    if len(s) <= 35:
+        return "Объём ответа: коротко и хлёстко (1–2 предложения максимум)."
+    if len(s) >= 110:
+        return "Объём ответа: развёрнуто и сочно (3–4 предложения с деталями)."
+    return ""
+
+
+def _detect_user_tone(user_text: str, author_quotes: list[str]) -> str:
+    """Classify interlocutor tone to adapt reply sharpness."""
+    s = (user_text or "").strip()
+    if not s:
+        return ""
+    letters = [c for c in s if c.isalpha()]
+    caps_ratio = (sum(1 for c in letters if c.isupper()) / len(letters)) if len(letters) >= 6 else 0.0
+    sample = s + " " + " ".join(author_quotes[-2:])
+    if _TROLL_TONE_RE.search(s) or caps_ratio >= 0.55 or s.count("!") >= 2:
+        return "Тон собеседника: дерзкий/провокационный — ответь жёстко, с острой иронией и без пощады."
+    if "?" in s and not _TROLL_TONE_RE.search(sample) and caps_ratio < 0.25:
+        return "Тон собеседника: спокойный/по делу — ответь чётко, по сути вопроса и с лёгкой фирменной иронией без лишней воды."
+    return ""
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
@@ -853,6 +945,130 @@ class TribunalBrain:
         assert last_err is not None
         raise last_err
 
+    async def _stream_openrouter_reply(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        on_chunk: Callable[[str], Awaitable[None]],
+        temperature: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Stream OpenRouter primary model response and emit partial 'reply' updates."""
+        if not self.openrouter_api_key or not self.openrouter_model:
+            return None
+        if self._is_cooled_down(self.openrouter_model):
+            return None
+        session = await self._get_session()
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": self.openrouter_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.75 if temperature is None else temperature,
+            "max_tokens": 2500,
+            "reasoning": {"effort": "low"},
+            "stream": True,
+        }
+        t0 = time.monotonic()
+        last_emit = 0.0
+        last_len = 0
+        buf_parts: list[str] = []
+        try:
+            async with session.post(
+                url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=18, connect=4)
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    self._record_err(self.openrouter_model, f"HTTP {resp.status}: {body[:160]}")
+                    return None
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except Exception:
+                        continue
+                    delta = (
+                        evt.get("choices", [{}])[0]
+                        .get("delta", {})
+                        .get("content")
+                    )
+                    if isinstance(delta, str) and delta:
+                        buf_parts.append(delta)
+                        now_m = time.monotonic()
+                        if now_m - last_emit >= 0.85:
+                            partial = _extract_partial_json_reply("".join(buf_parts))
+                            if len(partial) >= 24 and len(partial) - last_len >= 16:
+                                last_emit = now_m
+                                last_len = len(partial)
+                                try:
+                                    await on_chunk(partial)
+                                except Exception:
+                                    pass
+            full_raw = "".join(buf_parts)
+            parsed = _extract_json(full_raw)
+            self._total_requests += 1
+            self._record_ok(self.openrouter_model, latency_ms=int((time.monotonic() - t0) * 1000))
+            return parsed
+        except Exception as exc:
+            self._record_err(self.openrouter_model, str(exc))
+            logger.debug("OpenRouter stream fallback to standard pipeline: %s", exc)
+            return None
+
+    async def consolidate_memory_text(
+        self, label: str, text: str, max_chars: int = 520
+    ) -> str:
+        """Merge duplicate/outdated bullets when memory or glossary nears its char limit."""
+        s = (text or "").strip()
+        if len(s) < int(max_chars * 0.85):
+            return s
+        sys_p = (
+            "Ты — модуль сжатия долгосрочной памяти. Объедини дублирующиеся пункты, убери мелкие устаревшие детали "
+            f"и оставь только самые важные устойчивые факты (до {max_chars} символов, через '• '). "
+            'Верни строго JSON: {"text": "• ..."}'
+        )
+        usr_p = f"Объект: {label}\nТекущий текст:\n{s}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.35)
+            out = _as_text(data.get("text"))
+            if out and len(out) <= max_chars + 40:
+                return out[:max_chars]
+        except Exception:
+            pass
+        return s[:max_chars]
+
+    async def _critique_and_sharpen(
+        self, mode: str, source_context: str, draft: str
+    ) -> str:
+        """Two-pass self-critique to sharpen punchline and verify factual grounding."""
+        d = (draft or "").strip()
+        if not d or (not self.api_key and not self.groq_api_key and not self.openrouter_api_key):
+            return d
+        sys_p = (
+            f"Ты — редактор режима «{mode}». Проверь черновик по двум критериям: "
+            "1) нет выдуманных фактов/ников мимо контекста; 2) текст хлёсткий, смешной и с мощным панчлайном (2–3 предложения). "
+            "Если черновик уже хорош — верни его почти без изменений; если сухой — докрути. "
+            'Верни строго JSON: {"final": "..."}'
+        )
+        usr_p = f"Контекст:\n{source_context[:1200]}\n\nЧерновик:\n{d}"
+        try:
+            data = await self._ask_json(sys_p, usr_p, temperature=0.55)
+            final = _sanitize_llm_reply(_as_text(data.get("final")))
+            if final and len(final) >= 15:
+                return final
+        except Exception:
+            pass
+        return d
+
     async def transcribe_audio_groq(
         self, audio_bytes: bytes, filename: str = "voice.ogg", language: str = "ru"
     ) -> str:
@@ -921,7 +1137,12 @@ class TribunalBrain:
         )
         user_prompt = f"Автор: {author_name}\nРасшифровка: \"{transcript[:1200]}\""
         try:
-            data = await self._ask_json(system_prompt, user_prompt)
+            data = None
+            if on_stream_chunk is not None and self.openrouter_api_key:
+                full_sys = system_prompt + self._GLOBAL_STYLE_RULE + kindness_style_rule(get_chat_kindness())
+                data = await self._stream_openrouter_reply(full_sys, user_prompt, on_stream_chunk)
+            if data is None:
+                data = await self._ask_json(system_prompt, user_prompt)
             c = _as_text(data.get("comment"))
             if c:
                 return c
@@ -1297,6 +1518,7 @@ class TribunalBrain:
             if not accusation:
                 raise ValueError("Empty accusation")
             allowed_src = f"{defendant_name}\n{target_text}\n{context_block}\n{quotes_block}\n{memory_facts}"
+            accusation = await self._critique_and_sharpen("Суд / обвинение", allowed_src, accusation)
             accusation = _sanitize_hallucinated_mentions(accusation, allowed_src)
             return CourtAnalysis(
                 article=article, accusation=accusation, shame_title=shame_title
@@ -2979,6 +3201,9 @@ class TribunalBrain:
         user_relations: str = "",
         repeat_note: str = "",
         chat_glossary: str = "",
+        active_nickname: str = "",
+        followup_events: Optional[list[str]] = None,
+        on_stream_chunk: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
         chat_block = "\n".join(
@@ -3019,6 +3244,13 @@ class TribunalBrain:
             mem_block += f"Связи {author_name} в этом чате (с кем кентуется/спорит):\n{user_relations}\n\n"
         if other_memories:
             mem_block += f"Справка про других упомянутых участников (НЕ путай их с {author_name}!):\n{other_memories}\n\n"
+        if active_nickname:
+            mem_block += f"Закреплённая кличка/погоняло {author_name}: «{active_nickname}» (можешь органично подкалывать этим прозвищем).\n\n"
+        if followup_events:
+            ev_lines = "; ".join(e[:140] for e in followup_events[:2])
+            mem_block += (
+                f"НЕЗАКРЫТОЕ СОБЫТИЕ {author_name} (ранее он/она писал о будущем событии — естественно спроси/подколи, как прошло!): {ev_lines}\n\n"
+            )
         if repeat_note:
             mem_block += f"ЗАМЕТКА О ПОВТОРЕ: {repeat_note}\n\n"
         sum_block = (
@@ -3064,8 +3296,14 @@ class TribunalBrain:
             if len(thread_lines) >= 2
             else ""
         )
+        tone_hint = _detect_user_tone(user_text, author_quotes)
+        len_hint = _choose_reply_length_hint(user_text)
+        time_ctx = _current_time_context()
+        meta_hints = "\n".join(x for x in (time_ctx, tone_hint, len_hint) if x)
+        tone_block = f"{meta_hints}\n" if meta_hints else ""
         user_prompt = (
             f"Собеседник (КОМУ ТЫ ОТВЕЧАЕШЬ): {author_name}\n"
+            f"{tone_block}"
             f"{reply_ctx}"
             f"{quoted_ctx}"
             f"Его/её сообщение тебе: \"{_sanitize_user_input(user_text)[0]}\"\n\n"
@@ -3343,13 +3581,16 @@ class TribunalBrain:
             verdict = _as_text(data.get("verdict"))
             if instigator and sides and wrong:
                 allowed_src = f"{focus_text}\n{chat_block}"
+                verdict_clean = await self._critique_and_sharpen(
+                    "Разборка / вердикт админу",
+                    allowed_src,
+                    verdict or "Наблюдать и при повторе раздать слоумод.",
+                )
                 return {
                     "instigator": _sanitize_hallucinated_mentions(instigator, allowed_src),
                     "sides": _sanitize_hallucinated_mentions(sides, allowed_src),
                     "wrong": _sanitize_hallucinated_mentions(wrong, allowed_src),
-                    "verdict": _sanitize_hallucinated_mentions(
-                        verdict or "Наблюдать и при повторе раздать слоумод.", allowed_src
-                    ),
+                    "verdict": _sanitize_hallucinated_mentions(verdict_clean, allowed_src),
                 }
         except Exception as exc:
             logger.warning("Conflict analysis fallback used: %s", exc)
@@ -3416,6 +3657,8 @@ class TribunalBrain:
             data = await self._ask_json(system_prompt, user_prompt, temperature=0.45)
             facts = _as_text(data.get("facts")) or existing_facts
             rels = _as_text(data.get("relations")) or existing_relations
+            if len(facts) >= 520:
+                facts = await self.consolidate_memory_text(author_name, facts, max_chars=580)
             return facts[:650], rels[:450]
         except Exception as exc:
             logger.warning("User memory extraction skipped: %s", exc)
@@ -3476,6 +3719,202 @@ class TribunalBrain:
             "mvp": f"Главный поставщик букв этой недели — {top_name}.",
         }
 
+    @staticmethod
+    def _nick_only(raw_author: str) -> str:
+        s = (raw_author or "").strip()
+        m_nick = re.match(r"^@[A-Za-z0-9_]+\s+\((.+)\)$", s)
+        return m_nick.group(1).strip() if m_nick else s
+
+    async def council_of_three_llms(
+        self, question: str, chat_context: list[dict[str, str]]
+    ) -> dict[str, str]:
+        """Query OpenRouter, Gemini, and Groq in parallel and synthesize their verdict + disagreements."""
+        q = (question or "").strip()
+        ctx_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {m['text'][:160]}" for m in chat_context[-8:]
+        ) or "Контекста нет."
+        sys_p = (
+            "Ты — дерзкий, но умный эксперт в дружеском Telegram-чате. "
+            "Ответь на вопрос коротко и хлёстко (2–3 предложения) с опорой на факты. "
+            'Верни строго JSON: {"ans": "..."}'
+        )
+        usr_p = f"Контекст чата:\n{ctx_block}\n\nВопрос: {q[:600]}"
+        session = await self._get_session()
+
+        async def _ask_or() -> tuple[str, str]:
+            if not self.openrouter_api_key:
+                raise RuntimeError("no openrouter")
+            t0 = time.monotonic()
+            d = await self._call_openrouter_model(session, self.openrouter_model, sys_p, usr_p, temperature=0.65)
+            self._record_ok(self.openrouter_model, latency_ms=int((time.monotonic() - t0) * 1000))
+            return f"OpenRouter ({self.openrouter_model})", _sanitize_llm_reply(_as_text(d.get("ans")))
+
+        async def _ask_gem() -> tuple[str, str]:
+            if not self.api_key:
+                raise RuntimeError("no gemini")
+            t0 = time.monotonic()
+            d = await self._call_single_model(session, self.model, sys_p, usr_p, temperature=0.65)
+            self._record_ok(self.model, latency_ms=int((time.monotonic() - t0) * 1000))
+            return f"Gemini ({self.model})", _sanitize_llm_reply(_as_text(d.get("ans")))
+
+        async def _ask_gq() -> tuple[str, str]:
+            if not self.groq_api_key:
+                raise RuntimeError("no groq")
+            t0 = time.monotonic()
+            d = await self._call_groq_model(session, self.groq_model, sys_p, usr_p, temperature=0.65)
+            self._record_ok(self.groq_model, latency_ms=int((time.monotonic() - t0) * 1000))
+            return f"Groq ({self.groq_model})", _sanitize_llm_reply(_as_text(d.get("ans")))
+
+        raw_results = await asyncio.gather(_ask_or(), _ask_gem(), _ask_gq(), return_exceptions=True)
+        opinions: list[tuple[str, str]] = []
+        for item in raw_results:
+            if isinstance(item, tuple) and item[1]:
+                opinions.append(item)
+
+        if not opinions:
+            return {
+                "verdict": "Все три нейронки сейчас на перекуре — попробуй через минуту.",
+                "clash": "Спорить было некому.",
+                "opinions": "Нет ответов от провайдеров.",
+            }
+
+        opinions_block = "\n".join(f"• {name}: {ans[:260]}" for name, ans in opinions)
+        if len(opinions) == 1:
+            return {
+                "verdict": opinions[0][1],
+                "clash": f"Ответил только один провайдер ({opinions[0][0]}).",
+                "opinions": opinions_block,
+            }
+
+        synth_sys = (
+            "Ты — председатель совета трёх нейросетей. Тебе дали ответы разных моделей на один вопрос.\n"
+            "1) verdict: выведи один итоговый хлёсткий и точный ответ (2–3 предложения).\n"
+            "2) clash: коротко (1–2 предложения) напиши, в чём модели разошлись или кто из них нёс дичь.\n"
+            'Верни строго JSON: {"verdict": "...", "clash": "..."}'
+        )
+        synth_usr = f"Вопрос: {q[:400]}\n\nМнения моделей:\n{opinions_block}"
+        try:
+            sd = await self._ask_json(synth_sys, synth_usr, temperature=0.45)
+            verdict = _sanitize_llm_reply(_as_text(sd.get("verdict"))) or opinions[0][1]
+            clash = _sanitize_llm_reply(_as_text(sd.get("clash"))) or "Мнения в целом совпали."
+            return {"verdict": verdict, "clash": clash, "opinions": opinions_block}
+        except Exception:
+            return {
+                "verdict": opinions[0][1],
+                "clash": "Модели ответили, но итоговый синтез не успел собраться.",
+                "opinions": opinions_block,
+            }
+
+    async def generate_chat_skit(
+        self,
+        chat_title: str,
+        participants_info: list[tuple[str, str]],
+        recent_messages: list[dict[str, str]],
+    ) -> dict[str, str]:
+        """Generate a short comedic 5-6 line parody play based on real chat participants & memories."""
+        if not recent_messages:
+            return {
+                "title": "Антракт",
+                "script": "На сцене пусто, все ушли спать.",
+                "moral": "Занавес.",
+            }
+        chat_block = "\n".join(
+            f"{self._nick_only(m['username'])}: {m['text'][:200]}" for m in recent_messages[-40:]
+        )
+        chars_block = (
+            "\n".join(f"- {self._nick_only(n)}: {f[:220]}" for n, f in participants_info[:4])
+            if participants_info
+            else "Опирайся на характеры из свежей переписки."
+        )
+        sys_p = (
+            "Ты — сатирический драматург Telegram-чата. Напиши короткую угарную мини-пьесу (сценку) из 5–6 реплик "
+            "по мотивам свежей переписки и реальных характеров участников.\n"
+            "ВАЖНО: называй персонажей их отображаемыми никами из переписки (НЕ пиши @username), передай их реальную манеру речи и приколы.\n"
+            'Верни строго JSON: {"title": "название сценки", "script": "— Ник1: ...\n— Ник2: ...", "moral": "1 короткий панчлайн-финал"}'
+        )
+        usr_p = (
+            f"Чат: {chat_title}\n\n"
+            f"Характеры/досье участников:\n{chars_block}\n\n"
+            f"Свежая переписка:\n{chat_block}"
+        )
+        try:
+            d = await self._ask_json(sys_p, usr_p, temperature=0.75)
+            title = _sanitize_llm_reply(_as_text(d.get("title")))
+            script = _sanitize_llm_reply(_as_text(d.get("script")))
+            moral = _sanitize_llm_reply(_as_text(d.get("moral")))
+            if script:
+                return {
+                    "title": title or "Драма одного чата",
+                    "script": script,
+                    "moral": moral or "Занавес.",
+                }
+        except Exception as exc:
+            logger.warning("Chat skit fallback used: %s", exc)
+        return {
+            "title": f"Спектакль «{chat_title}»",
+            "script": "— Все: мы опять спорим ни о чём.\n— Бот: расходитесь, актёры.",
+            "moral": "Занавес.",
+        }
+
+    async def generate_chronicle(
+        self, chat_title: str, messages: list[dict[str, str]]
+    ) -> dict[str, str]:
+        """Generate a structured 'Chronicle of Madness' catch-up briefing for recent chat messages."""
+        if not messages:
+            return {
+                "headline": "Тишина в зале",
+                "characters": "Никто ничего не писал.",
+                "beef": "Споров не зафиксировано.",
+                "best_quote": "—",
+                "outcome": "Чат спит.",
+            }
+        def _nick_only(raw_author: str) -> str:
+            s = (raw_author or "").strip()
+            m_nick = re.match(r"^@[A-Za-z0-9_]+\s+\((.+)\)$", s)
+            if m_nick:
+                return m_nick.group(1).strip()
+            return s
+
+        chat_block = "\n".join(
+            f"{_nick_only(m['username'])}: {m['text'][:240]}" for m in messages[-120:]
+        )
+        system_prompt = (
+            "Ты — летописец и саркастический хронист Telegram-чата. "
+            "Кто-то пропустил переписку и просит «чтобыло». Сделай сочный, точный и смешной разбор пропущенного строго по реальным сообщениям. "
+            "Называй участников по их именам/никам из переписки, не выдумывай юзернеймы с @.\n"
+            "Верни строго JSON с 5 ключами:\n"
+            '{"headline": "яркий заголовок выпуска (до 70 символов)", '
+            '"characters": "2–3 коротких пункта (• Имя — что делал/отжёг)", '
+            '"beef": "главный спор, тема или безумие треда (1–2 предложения)", '
+            '"best_quote": "одна реальная самая смешная/дикая цитата с автором", '
+            '"outcome": "чем всё закончилось (1 короткое предложение)"}'
+        )
+        user_prompt = f"Чат: {chat_title}\n\nПереписка ({len(messages[-120:])} сообщ.):\n{chat_block}"
+        try:
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
+            headline = _as_text(data.get("headline"))
+            characters = _as_text(data.get("characters"))
+            beef = _as_text(data.get("beef"))
+            best_quote = _as_text(data.get("best_quote"))
+            outcome = _as_text(data.get("outcome"))
+            if headline and beef:
+                return {
+                    "headline": _sanitize_hallucinated_mentions(headline, chat_block),
+                    "characters": _sanitize_hallucinated_mentions(characters or "—", chat_block),
+                    "beef": _sanitize_hallucinated_mentions(beef, chat_block),
+                    "best_quote": _sanitize_hallucinated_mentions(best_quote or "—", chat_block),
+                    "outcome": _sanitize_hallucinated_mentions(outcome or "Разошлись без приговора.", chat_block),
+                }
+        except Exception as exc:
+            logger.warning("Chronicle fallback used: %s", exc)
+        return {
+            "headline": f"Хроника чата «{chat_title}»",
+            "characters": "Активные участники обменялись серией сообщений.",
+            "beef": f"За последнее время накопилось {len(messages)} сообщений, но нейронка сейчас на перерыве.",
+            "best_quote": f"{messages[-1]['username']}: {messages[-1]['text'][:120]}",
+            "outcome": "Все живы, суд продолжается.",
+        }
+
     async def summarize_rolling_and_glossary(
         self,
         existing_summary: str,
@@ -3506,6 +3945,8 @@ class TribunalBrain:
             data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
             s = _as_text(data.get("summary")) or existing_summary
             g = _as_text(data.get("glossary")) or existing_glossary
+            if len(g) >= 480:
+                g = await self.consolidate_memory_text("Глоссарий чата", g, max_chars=540)
             return s[:550], g[:600]
         except Exception as exc:
             logger.warning("Rolling summary skipped: %s", exc)
