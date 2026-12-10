@@ -806,6 +806,54 @@ class Database:
         name = f"@{row['username']}" if row["username"] else (row["full_name"] or clean)
         return int(row["user_id"]), name
 
+    async def find_user_by_name_or_nick(
+        self, chat_id: int, query: str
+    ) -> Optional[UserProfile]:
+        """Find a chat member by @username, full_name, alias, or stored nickname."""
+        q = (query or "").strip().lstrip("@").lower()
+        if not q:
+            return None
+        for uid, alias in self.USER_NAME_ALIASES.items():
+            if q in alias.lower():
+                prof = await self.get_user_profile(chat_id, uid)
+                if prof is not None:
+                    return prof
+        cur = await self.conn.execute(
+            "SELECT user_id, username, full_name FROM users WHERE chat_id = ?",
+            (chat_id,),
+        )
+        rows = await cur.fetchall()
+        # 1. Exact username / full_name match, then substring match
+        best_uid = 0
+        for r in rows:
+            un = str(r["username"] or "").lower()
+            fn = str(r["full_name"] or "").lower()
+            if q == un or q == fn:
+                best_uid = int(r["user_id"])
+                break
+        if not best_uid:
+            for r in rows:
+                un = str(r["username"] or "").lower()
+                fn = str(r["full_name"] or "").lower()
+                if (un and q in un) or (fn and q in fn):
+                    best_uid = int(r["user_id"])
+                    break
+        if not best_uid:
+            nick_cur = await self.conn.execute(
+                "SELECT k, v FROM kv_store WHERE k LIKE ?",
+                (f"nick:{chat_id}:%",),
+            )
+            for nr in await nick_cur.fetchall():
+                if q in str(nr["v"] or "").lower():
+                    try:
+                        best_uid = int(str(nr["k"]).split(":")[-1])
+                        break
+                    except ValueError:
+                        continue
+        if not best_uid:
+            return None
+        return await self.get_user_profile(chat_id, best_uid)
+
     async def get_user_group_chats(self, user_id: int) -> list[int]:
         cursor = await self.conn.execute(
             """

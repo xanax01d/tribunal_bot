@@ -3765,6 +3765,7 @@ class TribunalBrain:
         followup_events: Optional[list[str]] = None,
         url_context: str = "",
         web_context: str = "",
+        tool_executor: Optional[Callable[[str, str], Awaitable[str]]] = None,
         on_stream_chunk: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
@@ -3873,9 +3874,22 @@ class TribunalBrain:
         time_ctx = _current_time_context()
         meta_hints = "\n".join(x for x in (time_ctx, tone_hint, len_hint) if x)
         tone_block = f"{meta_hints}\n" if meta_hints else ""
+        tools_hint = (
+            "ИНСТРУМЕНТЫ (вызывай ТОЛЬКО если в контексте реально не хватает фактов для точного ответа!):\n"
+            "Доступные инструменты:\n"
+            "- search_chat: поиск по архиву ВСЕГО чата (кто что писал/скидывал)\n"
+            "- search_user: поиск по сообщениям конкретного участника (формат arg: 'Имя: запрос' или 'Имя')\n"
+            "- get_dossier: получить долгосрочное досье, связи и ходки участника (arg: 'Имя')\n"
+            "- web_search: поиск актуальной инфы в интернете (arg: 'поисковый запрос')\n"
+            'Чтобы вызвать инструмент, верни JSON: {"tool": "имя_инструмента", "arg": "аргумент"}\n'
+            'Если данных достаточно — сразу верни финальный ответ: {"reply": "..."}\n\n'
+            if tool_executor is not None
+            else ""
+        )
         user_prompt = (
             f"Собеседник (КОМУ ТЫ ОТВЕЧАЕШЬ): {author_name}\n"
             f"{tone_block}"
+            f"{tools_hint}"
             f"{reply_ctx}"
             f"{quoted_ctx}"
             f"Его/её сообщение тебе: \"{_sanitize_user_input(user_text)[0]}\"\n\n"
@@ -3893,7 +3907,41 @@ class TribunalBrain:
         preserve_pool = f"{author_name} {quoted_author} {ctx_authors}"
         is_heavy = self._is_complex_query(user_text, url_context, web_context)
         try:
-            data = await self._ask_json(system_prompt, user_prompt, heavy=is_heavy)
+            seen_calls: set[tuple[str, str]] = set()
+            tool_observations: list[str] = []
+            data: dict[str, Any] = {}
+            for step in range(3):
+                step_prompt = user_prompt
+                if tool_observations:
+                    step_prompt += "\n\nРЕЗУЛЬТАТЫ ВЫЗОВАННЫХ ИНСТРУМЕНТОВ:\n" + "\n\n".join(tool_observations)
+                    if step == 2:
+                        step_prompt += '\n\nИнструменты больше недоступны. Обязательно верни финальный ответ: {"reply": "..."}'
+                data = await self._ask_json(
+                    system_prompt, step_prompt, heavy=is_heavy or bool(tool_observations)
+                )
+                tool_name = _as_text(data.get("tool")).strip().lower()
+                tool_arg = _as_text(data.get("arg")).strip()
+                if (
+                    tool_executor is not None
+                    and tool_name in ("search_chat", "search_user", "get_dossier", "web_search")
+                    and tool_arg
+                    and step < 2
+                ):
+                    call_key = (tool_name, tool_arg.lower())
+                    if call_key in seen_calls:
+                        break
+                    seen_calls.add(call_key)
+                    try:
+                        obs = await tool_executor(tool_name, tool_arg)
+                    except Exception as tex:
+                        logger.debug("Tool %s(%r) failed: %s", tool_name, tool_arg, tex)
+                        obs = "Ошибка выполнения инструмента."
+                    tool_observations.append(
+                        f"[{tool_name}({tool_arg})]:\n{(obs or 'Ничего не найдено.')[:1400]}"
+                    )
+                    continue
+                break
+
             r = _sanitize_llm_reply(_as_text(data.get("reply")), preserve_text=preserve_pool)
             if r:
                 if _looks_truncated(r):

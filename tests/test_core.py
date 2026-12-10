@@ -788,3 +788,46 @@ def test_thread_disentanglement_and_coreference() -> None:
 
     assert _enrich_coreference("он вчера опять слился", "Саня") == "[про Саня] он вчера опять слился"
     assert _enrich_coreference("сегодня хорошая погода", "Саня") == "сегодня хорошая погода"
+
+
+@pytest.mark.asyncio
+async def test_react_tool_use_and_user_lookup(tmp_path) -> None:
+    db = Database(str(tmp_path / "test_react.db"), starting_points=200)
+    await db.connect()
+    try:
+        await db.upsert_user(1, 10, "sanya_dev", "Александр")
+        await db.set_user_nickname(1, 10, "Тайлер")
+        p1 = await db.find_user_by_name_or_nick(1, "@sanya_dev")
+        p2 = await db.find_user_by_name_or_nick(1, "алекс")
+        p3 = await db.find_user_by_name_or_nick(1, "Тайлер")
+        assert p1 is not None and p1.user_id == 10
+        assert p2 is not None and p2.user_id == 10
+        assert p3 is not None and p3.user_id == 10
+    finally:
+        await db.close()
+
+    brain = TribunalBrain(api_key="dummy")
+    calls: list[tuple[str, str]] = []
+    prompts_seen: list[str] = []
+
+    async def fake_ask_json(sys_p: str, usr_p: str, **kwargs):
+        prompts_seen.append(usr_p)
+        if len(prompts_seen) == 1:
+            return {"tool": "get_dossier", "arg": "Саня"}
+        return {"reply": "У Сани 200 баллов."}
+
+    async def fake_tool(name: str, arg: str) -> str:
+        calls.append((name, arg))
+        return "Досье Саня: баллы 200"
+
+    brain._ask_json = fake_ask_json  # type: ignore[method-assign]
+    ans = await brain.reply_in_chat(
+        author_name="Дима",
+        user_text="Сколько баллов у Сани?",
+        context_messages=[],
+        author_quotes=[],
+        tool_executor=fake_tool,
+    )
+    assert calls == [("get_dossier", "Саня")]
+    assert len(prompts_seen) == 2 and "Досье Саня: баллы 200" in prompts_seen[1]
+    assert "У Сани 200 баллов" in ans

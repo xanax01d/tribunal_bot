@@ -4651,6 +4651,86 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                 except Exception:
                     web_context = ""
 
+            async def _react_tool(t_name: str, t_arg: str) -> str:
+                if t_name == "web_search":
+                    res = await batch.brain.web_search(t_arg, max_results=4)
+                    return batch.brain.format_web_search_context(res) if res else "В интернете ничего не найдено."
+                if t_name == "get_dossier":
+                    prof = await batch.db.find_user_by_name_or_nick(chat_id, t_arg)
+                    if not prof:
+                        return f"Участник «{t_arg}» не найден в базе чата."
+                    mem = await batch.db.get_user_memory(chat_id, prof.user_id)
+                    rel = await batch.db.get_user_relations(chat_id, prof.user_id)
+                    nick = await batch.db.get_user_active_nickname(chat_id, prof.user_id)
+                    lbl = _display_name(prof.username, prof.full_name)
+                    parts = [f"Досье {lbl} (баллы: {prof.points}, судимости: {prof.convictions}):"]
+                    if nick:
+                        parts.append(f"Кличка: {nick}")
+                    if mem:
+                        parts.append(f"Факты:\n{mem}")
+                    if rel:
+                        parts.append(f"Связи:\n{rel}")
+                    return "\n".join(parts)
+                if t_name == "search_user":
+                    if ":" in t_arg:
+                        u_part, q_part = t_arg.split(":", 1)
+                    else:
+                        u_part, q_part = t_arg, ""
+                    prof = await batch.db.find_user_by_name_or_nick(chat_id, u_part.strip())
+                    if not prof:
+                        return f"Участник «{u_part.strip()}» не найден в чате."
+                    hits: list[dict[str, str]] = []
+                    if q_part.strip():
+                        qv = await batch.brain.embed_text(q_part.strip())
+                        if qv:
+                            hits = await batch.db.search_semantic_archive(
+                                chat_id,
+                                qv,
+                                limit=4,
+                                min_sim=0.36,
+                                user_id=prof.user_id,
+                                query_text=q_part.strip(),
+                                include_window=1,
+                            )
+                        if not hits:
+                            kws = _extract_rag_keywords(q_part.strip())
+                            if kws:
+                                hits = await batch.db.search_relevant_archive(
+                                    chat_id, kws, limit=4, user_id=prof.user_id
+                                )
+                    if not hits:
+                        arch = await batch.db.get_user_message_archive(chat_id, prof.user_id, limit=5)
+                        return "\n".join(f"- {x}" for x in arch) if arch else "Сообщений этого участника в архиве нет."
+                    return "\n".join(
+                        f"- {h.get('window') or h.get('text', '')}" for h in hits
+                    )
+                if t_name == "search_chat":
+                    hits = []
+                    qv = await batch.brain.embed_text(t_arg)
+                    if qv:
+                        hits = await batch.db.search_semantic_archive(
+                            chat_id,
+                            qv,
+                            limit=4,
+                            min_sim=0.38,
+                            query_text=t_arg,
+                            include_window=1,
+                        )
+                    if len(hits) < 3:
+                        kws = _extract_rag_keywords(t_arg) or t_arg.split()[:4]
+                        kw_hits = await batch.db.search_relevant_archive(chat_id, kws, limit=4)
+                        seen = {h.get("text", "") for h in hits}
+                        for kh in kw_hits:
+                            if kh.get("text", "") not in seen:
+                                hits.append(kh)
+                    if not hits:
+                        return "В архиве чата по этому запросу ничего не найдено."
+                    return "\n".join(
+                        f"- {h.get('window') or (h.get('username', '') + ': ' + h.get('text', ''))}"
+                        for h in hits[:5]
+                    )
+                return "Неизвестный инструмент."
+
             reply_text = await batch.brain.reply_in_chat(
                 author_name=author_name,
                 user_text=prompt_text,
@@ -4672,6 +4752,7 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                 followup_events=await batch.db.pop_due_user_events(chat_id, last_item.user_id),
                 url_context=url_context,
                 web_context=web_context,
+                tool_executor=_react_tool,
             )
         if q_vec:
             hist = _RECENT_BOT_QA.setdefault(chat_id, [])
