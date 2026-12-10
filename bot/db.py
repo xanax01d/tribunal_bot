@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
+from array import array
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -83,6 +86,7 @@ class Database:
                 daily_streak INTEGER DEFAULT 0,
                 reverse_cards INTEGER NOT NULL DEFAULT 0,
                 is_ignored INTEGER NOT NULL DEFAULT 0,
+                kindness INTEGER DEFAULT NULL,
                 PRIMARY KEY (chat_id, user_id)
             );
 
@@ -100,6 +104,29 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_messages_chat_user
                 ON messages (chat_id, user_id);
+
+            CREATE TABLE IF NOT EXISTS message_embeddings (
+                msg_id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                vec BLOB NOT NULL,
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_msg_emb_chat
+                ON message_embeddings (chat_id, msg_id DESC);
+
+            CREATE TABLE IF NOT EXISTS kv_store (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_relations (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                relations TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            );
 
             CREATE TABLE IF NOT EXISTS cases (
                 case_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,7 +216,11 @@ class Database:
 
             CREATE TABLE IF NOT EXISTS chat_settings (
                 chat_id INTEGER PRIMARY KEY,
-                auto_reply INTEGER NOT NULL DEFAULT 0
+                auto_reply INTEGER NOT NULL DEFAULT 0,
+                kindness INTEGER NOT NULL DEFAULT 0,
+                quiet_hours TEXT NOT NULL DEFAULT '',
+                admin_log_chat_id INTEGER DEFAULT NULL,
+                games_stopped INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS bounties (
@@ -267,6 +298,29 @@ class Database:
                 created_at REAL NOT NULL,
                 PRIMARY KEY (chat_id, user_id)
             );
+
+            CREATE TABLE IF NOT EXISTS command_cooldowns (
+                chat_id INTEGER NOT NULL,
+                command TEXT NOT NULL,
+                cooldown_sec INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, command)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_memory (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                facts_text TEXT NOT NULL DEFAULT '',
+                msg_count_since_update INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_rolling_summary (
+                chat_id INTEGER PRIMARY KEY,
+                summary_text TEXT NOT NULL DEFAULT '',
+                msg_count_since_update INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0
+            );
             """
         )
         # Safe migrations for existing SQLite databases.
@@ -277,11 +331,19 @@ class Database:
             "ALTER TABLE users ADD COLUMN daily_streak INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN reverse_cards INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN is_ignored INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN kindness INTEGER DEFAULT NULL",
+            "ALTER TABLE chat_settings ADD COLUMN kindness INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chat_settings ADD COLUMN quiet_hours TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chat_settings ADD COLUMN admin_log_chat_id INTEGER DEFAULT NULL",
+            "ALTER TABLE chat_settings ADD COLUMN games_stopped INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN tg_message_id INTEGER DEFAULT NULL",
+            "ALTER TABLE messages ADD COLUMN reply_to_message_id INTEGER DEFAULT NULL",
         ):
             try:
                 await self.conn.execute(alter_sql)
             except Exception:
                 pass
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_tgid ON messages (chat_id, tg_message_id)")
         await self.conn.commit()
 
     async def upsert_user(
@@ -300,17 +362,27 @@ class Database:
         await self.conn.commit()
 
     async def save_message(
-        self, chat_id: int, user_id: int, username: str, full_name: str, text: str
-    ) -> None:
+        self,
+        chat_id: int,
+        user_id: int,
+        username: str,
+        full_name: str,
+        text: str,
+        tg_message_id: Optional[int] = None,
+        reply_to_message_id: Optional[int] = None,
+    ) -> int:
         await self.upsert_user(chat_id, user_id, username, full_name)
         display = f"@{username}" if username else full_name
-        await self.conn.execute(
+        cur = await self.conn.execute(
             """
-            INSERT INTO messages (chat_id, user_id, username, text, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO messages (
+                chat_id, user_id, username, text, created_at, tg_message_id, reply_to_message_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (chat_id, user_id, display, text[:500], time.time()),
+            (chat_id, user_id, display, text[:500], time.time(), tg_message_id, reply_to_message_id),
         )
+        msg_id = int(cur.lastrowid or 0)
         # Keep per-chat history bounded at 50k messages (~5-8 MB in SQLite).
         await self.conn.execute(
             """
@@ -322,20 +394,165 @@ class Database:
             """,
             (chat_id, chat_id),
         )
+        await self.conn.execute(
+            """
+            DELETE FROM message_embeddings
+            WHERE chat_id = ?
+              AND msg_id NOT IN (SELECT id FROM messages WHERE chat_id = ?)
+            """,
+            (chat_id, chat_id),
+        )
         await self.conn.commit()
+        return msg_id
+
+    async def get_reply_thread(
+        self, chat_id: int, start_tg_msg_id: int, max_depth: int = 8
+    ) -> list[dict[str, str]]:
+        """Walk reply_to_message_id chain backwards and return chronological thread."""
+        if not start_tg_msg_id:
+            return []
+        chain: list[dict[str, str]] = []
+        seen: set[int] = set()
+        curr_id: Optional[int] = start_tg_msg_id
+        for _ in range(max_depth):
+            if not curr_id or curr_id in seen:
+                break
+            seen.add(curr_id)
+            cur = await self.conn.execute(
+                """
+                SELECT m.username, m.text, m.reply_to_message_id, m.user_id,
+                       u.username AS u_username, u.full_name AS u_full_name
+                FROM messages m
+                LEFT JOIN users u ON u.chat_id = m.chat_id AND u.user_id = m.user_id
+                WHERE m.chat_id = ? AND m.tg_message_id = ?
+                ORDER BY m.id DESC
+                LIMIT 1
+                """,
+                (chat_id, curr_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                break
+            chain.append(
+                {
+                    "username": self._format_ctx_author(row),
+                    "text": str(row["text"] or ""),
+                }
+            )
+            nxt = row["reply_to_message_id"]
+            curr_id = int(nxt) if nxt is not None else None
+        chain.reverse()
+        return chain
+
+    async def save_message_embedding(
+        self, msg_id: int, chat_id: int, vec: list[float]
+    ) -> None:
+        if not msg_id or not vec:
+            return
+        blob = array("f", vec).tobytes()
+        await self.conn.execute(
+            """
+            INSERT OR REPLACE INTO message_embeddings (msg_id, chat_id, vec, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (msg_id, chat_id, blob, time.time()),
+        )
+        await self.conn.commit()
+
+    async def search_semantic_archive(
+        self,
+        chat_id: int,
+        query_vec: list[float],
+        exclude_texts: Optional[set[str]] = None,
+        limit: int = 4,
+        scan_limit: int = 1000,
+        min_sim: float = 0.42,
+        user_id: Optional[int] = None,
+    ) -> list[dict[str, str]]:
+        """Cosine-similarity search over embedded messages, optionally scoped to user_id."""
+        if not query_vec:
+            return []
+        q_norm = math.sqrt(sum(x * x for x in query_vec))
+        if q_norm <= 1e-9:
+            return []
+        if user_id is not None:
+            cur = await self.conn.execute(
+                """
+                SELECT m.username, m.text, e.vec
+                FROM message_embeddings e
+                JOIN messages m ON m.id = e.msg_id
+                WHERE e.chat_id = ? AND m.user_id = ?
+                ORDER BY e.msg_id DESC
+                LIMIT ?
+                """,
+                (chat_id, user_id, scan_limit),
+            )
+        else:
+            cur = await self.conn.execute(
+                """
+                SELECT m.username, m.text, e.vec
+                FROM message_embeddings e
+                JOIN messages m ON m.id = e.msg_id
+                WHERE e.chat_id = ?
+                ORDER BY e.msg_id DESC
+                LIMIT ?
+                """,
+                (chat_id, scan_limit),
+            )
+        rows = await cur.fetchall()
+        excluded = exclude_texts or set()
+        q_len = len(query_vec)
+        scored: list[tuple[float, dict[str, str]]] = []
+        for r in rows:
+            txt = str(r["text"] or "").strip()
+            if len(txt) < 10 or txt in excluded:
+                continue
+            raw_blob = r["vec"]
+            if not raw_blob:
+                continue
+            vec = array("f")
+            vec.frombytes(raw_blob)
+            if len(vec) != q_len:
+                continue
+            v_norm = math.sqrt(sum(x * x for x in vec))
+            if v_norm <= 1e-9:
+                continue
+            dot = sum(a * b for a, b in zip(query_vec, vec))
+            sim = dot / (q_norm * v_norm)
+            if sim >= min_sim:
+                scored.append((sim, {"username": str(r["username"] or "Аноним"), "text": txt}))
+        scored.sort(key=lambda it: it[0], reverse=True)
+        return [it[1] for it in scored[:limit]]
+
+    USER_NAME_ALIASES: dict[int, str] = {8536515385: "Хесоям"}
+
+    @classmethod
+    def _format_ctx_author(cls, row: aiosqlite.Row) -> str:
+        uid = int(row["user_id"]) if "user_id" in row.keys() else 0
+        uname = (row["u_username"] or "").strip()
+        fname = cls.USER_NAME_ALIASES.get(uid) or (row["u_full_name"] or "").strip()
+        if uname and fname and fname != uname:
+            return f"@{uname} ({fname})"
+        if uname:
+            return f"@{uname}"
+        if fname:
+            return fname
+        return str(row["username"] or "user")
 
     async def get_recent_context(self, chat_id: int, limit: int = 15) -> list[dict[str, str]]:
         cursor = await self.conn.execute(
             """
-            SELECT username, text FROM messages
-            WHERE chat_id = ?
-            ORDER BY id DESC
+            SELECT m.user_id, m.username, m.text, u.username AS u_username, u.full_name AS u_full_name
+            FROM messages m
+            LEFT JOIN users u ON m.chat_id = u.chat_id AND m.user_id = u.user_id
+            WHERE m.chat_id = ?
+            ORDER BY m.id DESC
             LIMIT ?
             """,
             (chat_id, limit),
         )
         rows = await cursor.fetchall()
-        return [{"username": r["username"], "text": r["text"]} for r in reversed(rows)]
+        return [{"username": self._format_ctx_author(r), "text": r["text"]} for r in reversed(rows)]
 
     async def get_user_context(
         self, chat_id: int, *user_ids: int, limit: int = 20
@@ -347,15 +564,17 @@ class Database:
         placeholders = ",".join("?" for _ in ids)
         cursor = await self.conn.execute(
             f"""
-            SELECT username, text FROM messages
-            WHERE chat_id = ? AND user_id IN ({placeholders})
-            ORDER BY id DESC
+            SELECT m.user_id, m.username, m.text, u.username AS u_username, u.full_name AS u_full_name
+            FROM messages m
+            LEFT JOIN users u ON m.chat_id = u.chat_id AND m.user_id = u.user_id
+            WHERE m.chat_id = ? AND m.user_id IN ({placeholders})
+            ORDER BY m.id DESC
             LIMIT ?
             """,
             (chat_id, *ids, limit),
         )
         rows = await cursor.fetchall()
-        return [{"username": r["username"], "text": r["text"]} for r in reversed(rows)]
+        return [{"username": self._format_ctx_author(r), "text": r["text"]} for r in reversed(rows)]
 
     async def get_context_since(
         self, chat_id: int, seconds_ago: int, limit: int = 220
@@ -363,9 +582,11 @@ class Database:
         since_ts = time.time() - seconds_ago
         cursor = await self.conn.execute(
             """
-            SELECT username, text FROM messages
-            WHERE chat_id = ? AND created_at >= ?
-            ORDER BY id ASC
+            SELECT m.user_id, m.username, m.text, u.username AS u_username, u.full_name AS u_full_name
+            FROM messages m
+            LEFT JOIN users u ON m.chat_id = u.chat_id AND m.user_id = u.user_id
+            WHERE m.chat_id = ? AND m.created_at >= ?
+            ORDER BY m.id ASC
             """,
             (chat_id, since_ts),
         )
@@ -373,23 +594,25 @@ class Database:
         if len(rows) > limit:
             step = len(rows) / limit
             rows = [rows[int(i * step)] for i in range(limit)]
-        return [{"username": r["username"], "text": r["text"]} for r in rows]
+        return [{"username": self._format_ctx_author(r), "text": r["text"]} for r in rows]
 
     async def get_recent_context_with_ids(
         self, chat_id: int, limit: int = 15
     ) -> list[dict[str, object]]:
         cursor = await self.conn.execute(
             """
-            SELECT user_id, username, text FROM messages
-            WHERE chat_id = ?
-            ORDER BY id DESC
+            SELECT m.user_id, m.username, m.text, u.username AS u_username, u.full_name AS u_full_name
+            FROM messages m
+            LEFT JOIN users u ON m.chat_id = u.chat_id AND m.user_id = u.user_id
+            WHERE m.chat_id = ?
+            ORDER BY m.id DESC
             LIMIT ?
             """,
             (chat_id, limit),
         )
         rows = await cursor.fetchall()
         return [
-            {"user_id": int(r["user_id"]), "username": str(r["username"]), "text": str(r["text"])}
+            {"user_id": int(r["user_id"]), "username": self._format_ctx_author(r), "text": str(r["text"])}
             for r in reversed(rows)
         ]
 
@@ -935,6 +1158,10 @@ class Database:
             "DELETE FROM messages WHERE created_at < ?",
             (cutoff,),
         )
+        await self.conn.execute(
+            "DELETE FROM message_embeddings WHERE created_at < ? OR msg_id NOT IN (SELECT id FROM messages)",
+            (cutoff,),
+        )
         await self.conn.commit()
         deleted = int(cursor.rowcount or 0)
         if deleted > 0:
@@ -1468,6 +1695,542 @@ class Database:
         cache: dict[int, bool] = getattr(self, "_auto_reply_cache", {})
         cache[chat_id] = enabled
         self._auto_reply_cache = cache
+
+    async def get_kindness(self, chat_id: int) -> int:
+        cache: dict[int, int] = getattr(self, "_kindness_cache", {})
+        if chat_id in cache:
+            return cache[chat_id]
+        cur = await self.conn.execute(
+            "SELECT kindness FROM chat_settings WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        val = max(0, min(100, int(row["kindness"]))) if row and row["kindness"] is not None else 0
+        cache[chat_id] = val
+        self._kindness_cache = cache
+        return val
+
+    async def set_kindness(self, chat_id: int, value: int) -> int:
+        clamped = max(0, min(100, int(value)))
+        await self.conn.execute(
+            """
+            INSERT INTO chat_settings (chat_id, kindness) VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET kindness = excluded.kindness
+            """,
+            (chat_id, clamped),
+        )
+        await self.conn.commit()
+        cache: dict[int, int] = getattr(self, "_kindness_cache", {})
+        cache[chat_id] = clamped
+        self._kindness_cache = cache
+        return clamped
+
+    async def get_user_kindness(self, chat_id: int, user_id: int) -> Optional[int]:
+        cache: dict[tuple[int, int], Optional[int]] = getattr(self, "_user_kindness_cache", {})
+        key = (chat_id, user_id)
+        if key in cache:
+            return cache[key]
+        cur = await self.conn.execute(
+            "SELECT kindness FROM users WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        val: Optional[int] = (
+            max(0, min(100, int(row["kindness"])))
+            if row and row["kindness"] is not None
+            else None
+        )
+        cache[key] = val
+        self._user_kindness_cache = cache
+        return val
+
+    async def set_user_kindness(
+        self, chat_id: int, user_id: int, value: Optional[int]
+    ) -> Optional[int]:
+        clamped: Optional[int] = None if value is None else max(0, min(100, int(value)))
+        await self.conn.execute(
+            """
+            INSERT INTO users (chat_id, user_id, kindness) VALUES (?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET kindness = excluded.kindness
+            """,
+            (chat_id, user_id, clamped),
+        )
+        await self.conn.commit()
+        cache: dict[tuple[int, int], Optional[int]] = getattr(self, "_user_kindness_cache", {})
+        cache[(chat_id, user_id)] = clamped
+        self._user_kindness_cache = cache
+        return clamped
+
+    async def get_effective_kindness(self, chat_id: int, user_id: int) -> int:
+        user_val = await self.get_user_kindness(chat_id, user_id)
+        if user_val is not None:
+            return user_val
+        return await self.get_kindness(chat_id)
+
+    async def get_quiet_hours(self, chat_id: int) -> str:
+        cache: dict[int, str] = getattr(self, "_quiet_cache", {})
+        if chat_id in cache:
+            return cache[chat_id]
+        cur = await self.conn.execute(
+            "SELECT quiet_hours FROM chat_settings WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        val = str(row["quiet_hours"] or "") if row else ""
+        cache[chat_id] = val
+        self._quiet_cache = cache
+        return val
+
+    async def set_quiet_hours(self, chat_id: int, spec: str) -> str:
+        clean = spec.strip()
+        await self.conn.execute(
+            """
+            INSERT INTO chat_settings (chat_id, quiet_hours) VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET quiet_hours = excluded.quiet_hours
+            """,
+            (chat_id, clean),
+        )
+        await self.conn.commit()
+        cache: dict[int, str] = getattr(self, "_quiet_cache", {})
+        cache[chat_id] = clean
+        self._quiet_cache = cache
+        return clean
+
+    async def is_quiet_now(
+        self, chat_id: int, now_dt: Optional[datetime.datetime] = None
+    ) -> bool:
+        spec = await self.get_quiet_hours(chat_id)
+        if not spec or "-" not in spec:
+            return False
+        try:
+            start_s, end_s = spec.split("-", 1)
+            sh, sm = (int(x) for x in start_s.strip().split(":", 1))
+            eh, em = (int(x) for x in end_s.strip().split(":", 1))
+            dt = now_dt or datetime.datetime.now()
+            cur_min = dt.hour * 60 + dt.minute
+            start_min = sh * 60 + sm
+            end_min = eh * 60 + em
+        except Exception:
+            return False
+        if start_min == end_min:
+            return False
+        if start_min < end_min:
+            return start_min <= cur_min < end_min
+        return cur_min >= start_min or cur_min < end_min
+
+    async def get_admin_log_target(self, chat_id: int) -> Optional[int]:
+        cache: dict[int, Optional[int]] = getattr(self, "_admin_log_cache", {})
+        if chat_id in cache:
+            return cache[chat_id]
+        cur = await self.conn.execute(
+            "SELECT admin_log_chat_id FROM chat_settings WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        val = int(row["admin_log_chat_id"]) if row and row["admin_log_chat_id"] is not None else None
+        cache[chat_id] = val
+        self._admin_log_cache = cache
+        return val
+
+    async def set_admin_log_target(self, chat_id: int, target_id: Optional[int]) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO chat_settings (chat_id, admin_log_chat_id) VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET admin_log_chat_id = excluded.admin_log_chat_id
+            """,
+            (chat_id, target_id),
+        )
+        await self.conn.commit()
+        cache: dict[int, Optional[int]] = getattr(self, "_admin_log_cache", {})
+        cache[chat_id] = target_id
+        self._admin_log_cache = cache
+
+    async def is_games_stopped(self, chat_id: int) -> bool:
+        cache: dict[int, bool] = getattr(self, "_games_stopped_cache", {})
+        if chat_id in cache:
+            return cache[chat_id]
+        cur = await self.conn.execute(
+            "SELECT games_stopped FROM chat_settings WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        val = bool(row["games_stopped"]) if row and row["games_stopped"] is not None else False
+        cache[chat_id] = val
+        self._games_stopped_cache = cache
+        return val
+
+    async def set_games_stopped(self, chat_id: int, stopped: bool) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO chat_settings (chat_id, games_stopped) VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET games_stopped = excluded.games_stopped
+            """,
+            (chat_id, 1 if stopped else 0),
+        )
+        await self.conn.commit()
+        cache: dict[int, bool] = getattr(self, "_games_stopped_cache", {})
+        cache[chat_id] = stopped
+        self._games_stopped_cache = cache
+
+    async def get_chat_members_known(
+        self, chat_id: int, exclude_ids: tuple[int, ...] = ()
+    ) -> list[tuple[int, str, str]]:
+        cur = await self.conn.execute(
+            "SELECT user_id, username, full_name FROM users WHERE chat_id = ? ORDER BY rowid DESC",
+            (chat_id,),
+        )
+        excl = set(exclude_ids)
+        out: list[tuple[int, str, str]] = []
+        for r in await cur.fetchall():
+            uid = int(r["user_id"])
+            if uid in excl:
+                continue
+            out.append((uid, str(r["username"] or ""), str(r["full_name"] or "")))
+        return out
+
+    async def search_messages(
+        self,
+        chat_id: int,
+        user_id: Optional[int] = None,
+        query: str = "",
+        limit: int = 20,
+        scan_limit: int = 1500,
+    ) -> list[dict[str, object]]:
+        if user_id is not None:
+            cur = await self.conn.execute(
+                """
+                SELECT user_id, username, text, created_at FROM messages
+                WHERE chat_id = ? AND user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, user_id, scan_limit),
+            )
+        else:
+            cur = await self.conn.execute(
+                """
+                SELECT user_id, username, text, created_at FROM messages
+                WHERE chat_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, scan_limit),
+            )
+        rows = await cur.fetchall()
+        q = query.strip().lower()
+        results: list[dict[str, object]] = []
+        for r in rows:
+            txt = str(r["text"] or "")
+            if q and q not in txt.lower():
+                continue
+            results.append(
+                {
+                    "user_id": int(r["user_id"]),
+                    "username": str(r["username"] or ""),
+                    "text": txt,
+                    "created_at": float(r["created_at"] or 0.0),
+                }
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    async def search_relevant_archive(
+        self,
+        chat_id: int,
+        keywords: list[str],
+        exclude_texts: Optional[set[str]] = None,
+        limit: int = 4,
+        scan_limit: int = 1500,
+        user_id: Optional[int] = None,
+    ) -> list[dict[str, str]]:
+        """Return older messages matching any of the given keywords, optionally scoped to user_id."""
+        clean_kw = [k.strip().lower() for k in keywords if k and len(k.strip()) >= 3]
+        if not clean_kw:
+            return []
+        if user_id is not None:
+            cur = await self.conn.execute(
+                """
+                SELECT username, text FROM messages
+                WHERE chat_id = ? AND user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, user_id, scan_limit),
+            )
+        else:
+            cur = await self.conn.execute(
+                """
+                SELECT username, text FROM messages
+                WHERE chat_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, scan_limit),
+            )
+        rows = await cur.fetchall()
+        excluded = exclude_texts or set()
+        scored: list[tuple[int, int, dict[str, str]]] = []
+        for idx, r in enumerate(rows):
+            txt = str(r["text"] or "").strip()
+            if len(txt) < 10 or txt.startswith("/") or txt in excluded:
+                continue
+            low = txt.lower()
+            hits = sum(1 for kw in clean_kw if kw in low)
+            if hits > 0:
+                scored.append((hits, -idx, {"username": str(r["username"] or "Аноним"), "text": txt}))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:limit]]
+
+    async def get_unembedded_messages(self, limit: int = 20) -> list[tuple[int, int, str]]:
+        """Return recent indexable messages missing from message_embeddings."""
+        cur = await self.conn.execute(
+            """
+            SELECT m.id, m.chat_id, m.text
+            FROM messages m
+            LEFT JOIN message_embeddings e ON e.msg_id = m.id
+            WHERE e.msg_id IS NULL
+              AND length(m.text) >= 15
+              AND m.text NOT LIKE '/%'
+            ORDER BY m.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = await cur.fetchall()
+        return [(int(r["id"]), int(r["chat_id"]), str(r["text"])) for r in rows]
+
+    async def get_embedding_stats(self, chat_id: Optional[int] = None) -> tuple[int, int]:
+        """Return (indexed_count, total_indexable_count) for semantic RAG."""
+        if chat_id is not None:
+            cur1 = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM message_embeddings WHERE chat_id = ?",
+                (chat_id,),
+            )
+            cur2 = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND length(text) >= 15 AND text NOT LIKE '/%'",
+                (chat_id,),
+            )
+        else:
+            cur1 = await self.conn.execute("SELECT COUNT(*) AS cnt FROM message_embeddings")
+            cur2 = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE length(text) >= 15 AND text NOT LIKE '/%'"
+            )
+        r1 = await cur1.fetchone()
+        r2 = await cur2.fetchone()
+        return int(r1["cnt"] if r1 else 0), int(r2["cnt"] if r2 else 0)
+
+    async def get_kv(self, key: str) -> Optional[str]:
+        cur = await self.conn.execute("SELECT v FROM kv_store WHERE k = ?", (key,))
+        row = await cur.fetchone()
+        return str(row["v"]) if row else None
+
+    async def set_kv(self, key: str, value: str) -> None:
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)",
+            (key, value),
+        )
+        await self.conn.commit()
+
+    # --- Long-term user memory ---
+
+    async def get_user_relations(self, chat_id: int, user_id: int) -> str:
+        cur = await self.conn.execute(
+            "SELECT relations FROM user_relations WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        return str(row["relations"] or "") if row else ""
+
+    async def set_user_relations(self, chat_id: int, user_id: int, relations: str) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO user_relations (chat_id, user_id, relations, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                relations = excluded.relations,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, user_id, relations[:500], time.time()),
+        )
+        await self.conn.commit()
+
+    async def get_chat_glossary(self, chat_id: int) -> str:
+        return (await self.get_kv(f"chat_glossary:{chat_id}")) or ""
+
+    async def set_chat_glossary(self, chat_id: int, glossary: str) -> None:
+        await self.set_kv(f"chat_glossary:{chat_id}", (glossary or "")[:650])
+
+    async def get_all_chat_memories(
+        self, chat_id: int, exclude_user_id: Optional[int] = None, limit: int = 8
+    ) -> list[tuple[str, str]]:
+        """Return (display_name, facts_text) for active chat members with saved memory."""
+        cur = await self.conn.execute(
+            """
+            SELECT m.user_id, m.facts_text, u.username AS u_username, u.full_name AS u_full_name
+            FROM user_memory m
+            LEFT JOIN users u ON u.chat_id = m.chat_id AND u.user_id = m.user_id
+            WHERE m.chat_id = ? AND m.facts_text != ''
+            ORDER BY m.updated_at DESC
+            LIMIT ?
+            """,
+            (chat_id, limit + 3),
+        )
+        rows = await cur.fetchall()
+        out: list[tuple[str, str]] = []
+        for r in rows:
+            uid = int(r["user_id"])
+            if exclude_user_id is not None and uid == exclude_user_id:
+                continue
+            uname = (r["u_username"] or "").strip()
+            fname = self.USER_NAME_ALIASES.get(uid) or (r["u_full_name"] or "").strip()
+            label = (
+                f"@{uname} ({fname})"
+                if uname and fname and fname != uname
+                else (f"@{uname}" if uname else (fname or f"user_{uid}"))
+            )
+            out.append((label, str(r["facts_text"])))
+            if len(out) >= limit:
+                break
+        return out
+
+    async def get_user_memory(self, chat_id: int, user_id: int) -> str:
+        cache: dict[tuple[int, int], str] = getattr(self, "_user_memory_cache", {})
+        key = (chat_id, user_id)
+        if key in cache:
+            return cache[key]
+        cur = await self.conn.execute(
+            "SELECT facts_text FROM user_memory WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        val = str(row["facts_text"] or "") if row else ""
+        cache[key] = val
+        self._user_memory_cache = cache
+        return val
+
+    async def set_user_memory(self, chat_id: int, user_id: int, facts_text: str) -> None:
+        clean = facts_text.strip()[:700]
+        now = time.time()
+        await self.conn.execute(
+            """
+            INSERT INTO user_memory (chat_id, user_id, facts_text, msg_count_since_update, updated_at)
+            VALUES (?, ?, ?, 0, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                facts_text = excluded.facts_text,
+                msg_count_since_update = 0,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, user_id, clean, now),
+        )
+        await self.conn.commit()
+        cache: dict[tuple[int, int], str] = getattr(self, "_user_memory_cache", {})
+        cache[(chat_id, user_id)] = clean
+        self._user_memory_cache = cache
+
+    async def bump_memory_counter(
+        self, chat_id: int, user_id: int, threshold: int = 25
+    ) -> bool:
+        await self.conn.execute(
+            """
+            INSERT INTO user_memory (chat_id, user_id, facts_text, msg_count_since_update, updated_at)
+            VALUES (?, ?, '', 1, 0)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                msg_count_since_update = user_memory.msg_count_since_update + 1
+            """,
+            (chat_id, user_id),
+        )
+        cur = await self.conn.execute(
+            "SELECT msg_count_since_update FROM user_memory WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        cnt = int(row["msg_count_since_update"]) if row else 0
+        if cnt >= threshold:
+            await self.conn.execute(
+                "UPDATE user_memory SET msg_count_since_update = 0 WHERE chat_id = ? AND user_id = ?",
+                (chat_id, user_id),
+            )
+            await self.conn.commit()
+            return True
+        await self.conn.commit()
+        return False
+
+    async def get_weekly_summary(self, chat_id: int) -> dict[str, object]:
+        since = time.time() - 7 * 86400
+        cur_cnt = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND created_at >= ?",
+            (chat_id, since),
+        )
+        msg_count = int((await cur_cnt.fetchone())["cnt"])
+
+        cur_fl = await self.conn.execute(
+            """
+            SELECT m.user_id, COALESCE(NULLIF(u.username, ''), NULLIF(m.username, ''), NULLIF(u.full_name, ''), CAST(m.user_id AS TEXT)) AS name,
+                   COUNT(*) AS cnt
+            FROM messages m
+            LEFT JOIN users u ON u.chat_id = m.chat_id AND u.user_id = m.user_id
+            WHERE m.chat_id = ? AND m.created_at >= ?
+            GROUP BY m.user_id
+            ORDER BY cnt DESC
+            LIMIT 3
+            """,
+            (chat_id, since),
+        )
+        top_flooders = [(str(r["name"]), int(r["cnt"])) for r in await cur_fl.fetchall()]
+
+        cur_cases = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM cases WHERE chat_id = ? AND created_at >= ?",
+            (chat_id, since),
+        )
+        cases_count = int((await cur_cases.fetchone())["cnt"])
+
+        cur_def = await self.conn.execute(
+            """
+            SELECT defendant_name, COUNT(*) AS cnt
+            FROM cases
+            WHERE chat_id = ? AND created_at >= ?
+            GROUP BY defendant_id
+            ORDER BY cnt DESC
+            LIMIT 3
+            """,
+            (chat_id, since),
+        )
+        top_defendants = [(str(r["defendant_name"]), int(r["cnt"])) for r in await cur_def.fetchall()]
+
+        cur_q = await self.conn.execute(
+            """
+            SELECT author_name, text FROM saved_quotes
+            WHERE chat_id = ? AND created_at >= ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (chat_id, since),
+        )
+        q_row = await cur_q.fetchone()
+        quote = (str(q_row["author_name"]), str(q_row["text"])) if q_row else None
+
+        cur_msgs = await self.conn.execute(
+            """
+            SELECT username, text FROM messages
+            WHERE chat_id = ? AND created_at >= ?
+            ORDER BY id DESC LIMIT 100
+            """,
+            (chat_id, since),
+        )
+        sample_messages = [
+            {"username": str(r["username"]), "text": str(r["text"])}
+            for r in reversed(await cur_msgs.fetchall())
+        ]
+        treasury = await self.get_treasury(chat_id)
+        return {
+            "msg_count": msg_count,
+            "top_flooders": top_flooders,
+            "cases_count": cases_count,
+            "top_defendants": top_defendants,
+            "quote": quote,
+            "sample_messages": sample_messages,
+            "treasury": treasury,
+        }
 
     async def get_reverse_cards(self, chat_id: int, user_id: int) -> int:
         cur = await self.conn.execute(
@@ -2120,3 +2883,102 @@ class Database:
             "hunters": top_hunters,
             "victims": top_victims,
         }
+
+    # --- Per-chat command cooldowns ---
+
+    async def set_command_cooldown(self, chat_id: int, command: str, cooldown_sec: int) -> None:
+        cmd = command.strip().lstrip("/").lower()
+        await self.conn.execute(
+            """
+            INSERT INTO command_cooldowns (chat_id, command, cooldown_sec)
+            VALUES (?, ?, ?)
+            ON CONFLICT(chat_id, command) DO UPDATE SET cooldown_sec = excluded.cooldown_sec
+            """,
+            (chat_id, cmd, max(0, int(cooldown_sec))),
+        )
+        await self.conn.commit()
+
+    async def delete_command_cooldown(self, chat_id: int, command: str) -> bool:
+        cmd = command.strip().lstrip("/").lower()
+        cur = await self.conn.execute(
+            "DELETE FROM command_cooldowns WHERE chat_id = ? AND command = ?",
+            (chat_id, cmd),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_command_cooldown(self, chat_id: int, command: str) -> Optional[int]:
+        cmd = command.strip().lstrip("/").lower()
+        cur = await self.conn.execute(
+            "SELECT cooldown_sec FROM command_cooldowns WHERE chat_id = ? AND command = ?",
+            (chat_id, cmd),
+        )
+        row = await cur.fetchone()
+        return int(row["cooldown_sec"]) if row else None
+
+    async def get_all_command_cooldowns(self, chat_id: int) -> dict[str, int]:
+        cur = await self.conn.execute(
+            "SELECT command, cooldown_sec FROM command_cooldowns WHERE chat_id = ? ORDER BY command ASC",
+            (chat_id,),
+        )
+        rows = await cur.fetchall()
+        return {str(r["command"]): int(r["cooldown_sec"]) for r in rows}
+
+    async def get_chat_rolling_summary(self, chat_id: int) -> str:
+        cache: dict[int, str] = getattr(self, "_rolling_summary_cache", {})
+        if chat_id in cache:
+            return cache[chat_id]
+        cur = await self.conn.execute(
+            "SELECT summary_text FROM chat_rolling_summary WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        val = str(row["summary_text"] or "") if row else ""
+        cache[chat_id] = val
+        self._rolling_summary_cache = cache
+        return val
+
+    async def set_chat_rolling_summary(self, chat_id: int, summary_text: str) -> None:
+        clean = summary_text.strip()[:600]
+        now = time.time()
+        await self.conn.execute(
+            """
+            INSERT INTO chat_rolling_summary (chat_id, summary_text, msg_count_since_update, updated_at)
+            VALUES (?, ?, 0, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                summary_text = excluded.summary_text,
+                msg_count_since_update = 0,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, clean, now),
+        )
+        await self.conn.commit()
+        cache: dict[int, str] = getattr(self, "_rolling_summary_cache", {})
+        cache[chat_id] = clean
+        self._rolling_summary_cache = cache
+
+    async def bump_chat_summary_counter(self, chat_id: int, threshold: int = 30) -> bool:
+        await self.conn.execute(
+            """
+            INSERT INTO chat_rolling_summary (chat_id, summary_text, msg_count_since_update, updated_at)
+            VALUES (?, '', 1, 0)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                msg_count_since_update = chat_rolling_summary.msg_count_since_update + 1
+            """,
+            (chat_id,),
+        )
+        cur = await self.conn.execute(
+            "SELECT msg_count_since_update FROM chat_rolling_summary WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        cnt = int(row["msg_count_since_update"]) if row else 0
+        if cnt >= threshold:
+            await self.conn.execute(
+                "UPDATE chat_rolling_summary SET msg_count_since_update = 0 WHERE chat_id = ?",
+                (chat_id,),
+            )
+            await self.conn.commit()
+            return True
+        await self.conn.commit()
+        return False
