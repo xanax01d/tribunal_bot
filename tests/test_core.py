@@ -882,3 +882,23 @@ def test_cot_anti_cliche_quota_guard_and_html_code() -> None:
     assert "<code>x &lt; 10</code>" in rendered
     assert '<pre><code class="language-python">print(&#x27;a &lt; b&#x27;)</code></pre>' in rendered
     assert "&amp;lt;" not in rendered
+
+
+def test_tiktok_slideshow_parser() -> None:
+    from bot.handlers.roast import _extract_tiktok_url, _parse_tiktok_universal_images
+
+    assert (
+        _extract_tiktok_url("глянь https://www.tiktok.com/@user/photo/731234567890")
+        == "https://www.tiktok.com/@user/photo/731234567890"
+    )
+    sample_html = (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+        '{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"imagePost":{"images":['
+        '{"imageURL":{"urlList":["https://cdn.example.com/1.jpg"]}},'
+        '{"imageURL":{"urlList":["https://cdn.example.com/2.jpg"]}}'
+        ']}}}}}}</script>'
+    )
+    assert _parse_tiktok_universal_images(sample_html) == [
+        "https://cdn.example.com/1.jpg",
+        "https://cdn.example.com/2.jpg",
+    ]

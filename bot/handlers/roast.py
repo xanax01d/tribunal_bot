@@ -7,11 +7,15 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import html
 import io
+import json
 import logging
 import random
 import re
 import time
 from typing import Optional
+from urllib.parse import quote_plus
+
+import aiohttp
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -94,6 +98,116 @@ def _extract_social_video_url(text: str) -> str:
     return m.group(0).rstrip(".,;:!?") if m else ""
 
 
+def _parse_tiktok_universal_images(page_html: str) -> list[str]:
+    """Extract image URLs from TikTok __UNIVERSAL_DATA_FOR_REHYDRATION__ JSON if present."""
+    if not page_html:
+        return []
+    m = re.search(
+        r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+        page_html,
+        flags=re.I | re.S,
+    )
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return []
+    scope = data.get("__DEFAULT_SCOPE__") or {}
+    item = (
+        (scope.get("webapp.video-detail") or {}).get("itemInfo", {}).get("itemStruct")
+        or {}
+    )
+    imgs = (item.get("imagePost") or {}).get("images") or []
+    urls: list[str] = []
+    for im in imgs:
+        url_list = (im.get("imageURL") or {}).get("urlList") or []
+        if url_list:
+            urls.append(str(url_list[0]))
+    return urls
+
+
+async def _fetch_tiktok_slideshow(url: str) -> list[str]:
+    """Fetch slideshow image URLs for a TikTok photo post via tikwm API or HTML fallback."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+    }
+    timeout = aiohttp.ClientTimeout(total=10.0, connect=4.0)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            api_url = f"https://www.tikwm.com/api/?url={quote_plus(url)}"
+            try:
+                async with session.get(api_url, headers=headers) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json(content_type=None)
+                        imgs = ((payload or {}).get("data") or {}).get("images") or []
+                        clean_imgs = [str(u).strip() for u in imgs if str(u).strip().startswith("http")]
+                        if clean_imgs:
+                            return clean_imgs
+            except Exception as exc:
+                logger.debug("tikwm slideshow lookup skipped for %s: %s", url, exc)
+
+            try:
+                async with session.get(url, headers=headers, allow_redirects=True) as resp:
+                    if resp.status < 400:
+                        html_body = await resp.text(errors="ignore")
+                        parsed = _parse_tiktok_universal_images(html_body)
+                        if parsed:
+                            return parsed
+            except Exception as exc:
+                logger.debug("TikTok HTML slideshow fallback skipped for %s: %s", url, exc)
+    except Exception as exc:
+        logger.debug("TikTok slideshow session failed: %s", exc)
+    return []
+
+
+async def _send_tiktok_slideshow(
+    bot: Bot, chat_id: int, image_urls: list[str], caption: str
+) -> bool:
+    """Download TikTok slideshow images and send them as photo or media group(s)."""
+    if not image_urls:
+        return False
+    timeout = aiohttp.ClientTimeout(total=12.0, connect=4.0)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    async def _dl(session: aiohttp.ClientSession, img_url: str) -> Optional[bytes]:
+        try:
+            async with session.get(img_url, headers=headers) as resp:
+                if resp.status >= 400:
+                    return None
+                raw = await resp.content.read(10 * 1024 * 1024)
+                return raw if raw else None
+        except Exception:
+            return None
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        downloaded = await asyncio.gather(*(_dl(session, u) for u in image_urls[:20]))
+
+    blobs = [b for b in downloaded if b]
+    if not blobs:
+        return False
+    if len(blobs) == 1:
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=BufferedInputFile(blobs[0], filename="slide_1.jpg"),
+            caption=caption,
+        )
+        return True
+
+    for batch_start in range(0, len(blobs), 10):
+        chunk = blobs[batch_start : batch_start + 10]
+        media = [
+            InputMediaPhoto(
+                media=BufferedInputFile(b, filename=f"slide_{batch_start + idx + 1}.jpg"),
+                caption=caption if (batch_start == 0 and idx == 0) else None,
+            )
+            for idx, b in enumerate(chunk)
+        ]
+        await bot.send_media_group(chat_id=chat_id, media=media)
+    return True
+
+
 async def _download_and_send_tiktok(
     message: Message, bot: Bot, url: str, explicit_cmd: bool = False
 ) -> None:
@@ -128,9 +242,18 @@ async def _download_and_send_tiktok(
         pass
 
     try:
-        await bot.send_chat_action(chat_id, "upload_video")
+        await bot.send_chat_action(chat_id, "upload_photo" if "/photo/" in url.lower() else "upload_video")
     except Exception:
         pass
+
+    is_tiktok = bool(_extract_tiktok_url(url))
+    if is_tiktok and "/photo/" in url.lower():
+        slides = await _fetch_tiktok_slideshow(url)
+        if slides and await _send_tiktok_slideshow(bot, chat_id, slides, caption):
+            return
+        if explicit_cmd:
+            await bot.send_message(chat_id, "Не удалось вытянуть слайдшоу из TikTok.")
+        return
 
     with tempfile.TemporaryDirectory() as tmpdir:
         out_tpl = os.path.join(tmpdir, "tt.%(ext)s")
@@ -162,14 +285,20 @@ async def _download_and_send_tiktok(
             for fn in os.listdir(tmpdir)
             if not fn.endswith(".part") and os.path.isfile(os.path.join(tmpdir, fn))
         ]
-        if not files:
+        video_exts = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
+        video_files = [f for f in files if f.lower().endswith(video_exts)]
+        if not video_files:
+            if is_tiktok:
+                slides = await _fetch_tiktok_slideshow(url)
+                if slides and await _send_tiktok_slideshow(bot, chat_id, slides, caption):
+                    return
             err_s = err_b.decode("utf-8", errors="ignore")[:160] if err_b else ""
             logger.debug("TikTok no output file for %s: %s", url, err_s)
             if explicit_cmd:
-                await bot.send_message(chat_id, "Не получилось вытянуть видео (возможно, слайдшоу, приватное или > 48 МБ).")
+                await bot.send_message(chat_id, "Не получилось вытянуть видео или слайдшоу (возможно, приватное или > 48 МБ).")
             return
 
-        video_path = max(files, key=os.path.getsize)
+        video_path = max(video_files, key=os.path.getsize)
         if os.path.getsize(video_path) > 49 * 1024 * 1024:
             if explicit_cmd:
                 await bot.send_message(chat_id, "Видео тяжелее 49 МБ — Telegram не пропустит.")
