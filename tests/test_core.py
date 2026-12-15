@@ -902,3 +902,18 @@ def test_tiktok_slideshow_parser() -> None:
         "https://cdn.example.com/1.jpg",
         "https://cdn.example.com/2.jpg",
     ]
+
+    from bot.handlers.roast import _extract_og_video_url, _extract_social_video_url
+
+    assert (
+        _extract_social_video_url("чекни https://www.instagram.com/p/ABC123/?igsh=1")
+        == "https://www.instagram.com/p/ABC123/?igsh=1"
+    )
+    assert (
+        _extract_social_video_url("https://m.youtube.com/shorts/dQw4w9WgXcQ")
+        == "https://m.youtube.com/shorts/dQw4w9WgXcQ"
+    )
+    assert (
+        _extract_og_video_url('<meta property="og:video" content="https://cdn.ig.com/v.mp4?a=1&amp;b=2">')
+        == "https://cdn.ig.com/v.mp4?a=1&b=2"
+    )

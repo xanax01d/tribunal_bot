@@ -80,7 +80,8 @@ _TIKTOK_URL_RE = re.compile(
 _SOCIAL_VIDEO_URL_RE = re.compile(
     r"https?://(?:"
     r"(?:(?:www|m|vm|vt)\.)?tiktok\.com/[^\s<>\"'\)\]]+"
-    r"|(?:www\.)?instagram\.com/(?:reel|reels)/[^\s<>\"'\)\]]+"
+    r"|(?:www\.|m\.)?instagram\.com/(?:reel|reels|p|share/reel)/[^\s<>\"'\)\]]+"
+    r"|instagr\.am/(?:reel|p)/[^\s<>\"'\)\]]+"
     r"|(?:www\.|m\.)?youtube\.com/shorts/[^\s<>\"'\)\]]+"
     r"|(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/[^/\s]+/status/\d+[^\s<>\"'\)\]]*"
     r")",
@@ -208,6 +209,75 @@ async def _send_tiktok_slideshow(
     return True
 
 
+def _extract_og_video_url(page_html: str) -> str:
+    """Extract direct MP4 video URL from og:video / twitter:player:stream meta tags."""
+    if not page_html:
+        return ""
+    for pat in (
+        r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::secure_url)?["\']',
+        r'<meta[^>]+name=["\']twitter:player:stream["\'][^>]+content=["\']([^"\']+)["\']',
+        r'"video_url"\s*:\s*"(https:[^"]+)"',
+    ):
+        m = re.search(pat, page_html, flags=re.I)
+        if m:
+            candidate = html.unescape(m.group(1)).replace("\\u0026", "&").replace("\\/", "/").strip()
+            if candidate.startswith(("http://", "https://")):
+                return candidate
+    return ""
+
+
+async def _fetch_instagram_reel_bytes(url: str) -> Optional[bytes]:
+    """Fallback Instagram Reels downloader via public embed/mirror hosts (vxinstagram/kkinstagram/ddinstagram)."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    path_q = parsed.path or ""
+    if parsed.query:
+        path_q = f"{path_q}?{parsed.query}"
+    mirrors = [
+        f"https://www.vxinstagram.com{path_q}",
+        f"https://www.kkinstagram.com{path_q}",
+        f"https://ddinstagram.com{path_q}",
+    ]
+    headers = {
+        "User-Agent": "TelegramBot (like TwitterBot)",
+        "Accept": "text/html,application/xhtml+xml,*/*",
+    }
+    timeout = aiohttp.ClientTimeout(total=15.0, connect=5.0)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for m_url in mirrors:
+                try:
+                    async with session.get(m_url, headers=headers, allow_redirects=True) as resp:
+                        if resp.status >= 400:
+                            continue
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        if "video/" in ctype:
+                            raw = await resp.content.read(48 * 1024 * 1024)
+                            if len(raw) > 10_000:
+                                return raw
+                            continue
+                        page = await resp.text(errors="ignore")
+                        vid_url = _extract_og_video_url(page)
+                        if not vid_url:
+                            continue
+                        async with session.get(
+                            vid_url,
+                            headers={"User-Agent": "Mozilla/5.0"},
+                            allow_redirects=True,
+                        ) as vresp:
+                            if vresp.status < 400:
+                                raw = await vresp.content.read(48 * 1024 * 1024)
+                                if len(raw) > 10_000:
+                                    return raw
+                except Exception as exc:
+                    logger.debug("IG mirror %s failed: %s", m_url, exc)
+    except Exception as exc:
+        logger.debug("IG fallback session failed: %s", exc)
+    return None
+
+
 async def _download_and_send_tiktok(
     message: Message, bot: Bot, url: str, explicit_cmd: bool = False
 ) -> None:
@@ -257,43 +327,81 @@ async def _download_and_send_tiktok(
 
     with tempfile.TemporaryDirectory() as tmpdir:
         out_tpl = os.path.join(tmpdir, "tt.%(ext)s")
+        base_args = [
+            ytdlp,
+            "--no-playlist",
+            "--max-filesize",
+            "48M",
+            "-S",
+            "vcodec:h264,res:720,ext:mp4:m4a",
+            "-f",
+            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            out_tpl,
+        ]
+        err_b = b""
         try:
             proc = await asyncio.create_subprocess_exec(
-                ytdlp,
-                "--no-playlist",
-                "--max-filesize",
-                "48M",
-                "-f",
-                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-                "--merge-output-format",
-                "mp4",
-                "-o",
-                out_tpl,
+                *base_args,
                 url,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=35.0)
+            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=55.0)
         except Exception as exc:
-            logger.debug("TikTok download timeout/error for %s: %s", url, exc)
-            if explicit_cmd:
-                await bot.send_message(chat_id, "Не удалось скачать TikTok (таймаут или ошибка).")
-            return
+            logger.debug("Social video download timeout/error for %s: %s", url, exc)
 
+        video_exts = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
         files = [
             os.path.join(tmpdir, fn)
             for fn in os.listdir(tmpdir)
             if not fn.endswith(".part") and os.path.isfile(os.path.join(tmpdir, fn))
         ]
-        video_exts = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
         video_files = [f for f in files if f.lower().endswith(video_exts)]
+
+        # Retry YouTube Shorts with android/ios player_client if default failed
+        if not video_files and "youtube.com/shorts/" in url.lower():
+            try:
+                proc2 = await asyncio.create_subprocess_exec(
+                    *base_args,
+                    "--extractor-args",
+                    "youtube:player_client=android,ios",
+                    url,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, err_b = await asyncio.wait_for(proc2.communicate(), timeout=45.0)
+                files = [
+                    os.path.join(tmpdir, fn)
+                    for fn in os.listdir(tmpdir)
+                    if not fn.endswith(".part") and os.path.isfile(os.path.join(tmpdir, fn))
+                ]
+                video_files = [f for f in files if f.lower().endswith(video_exts)]
+            except Exception as exc:
+                logger.debug("YouTube Shorts android fallback failed for %s: %s", url, exc)
+
         if not video_files:
             if is_tiktok:
                 slides = await _fetch_tiktok_slideshow(url)
                 if slides and await _send_tiktok_slideshow(bot, chat_id, slides, caption):
                     return
+            if "instagram.com" in url.lower() or "instagr.am" in url.lower():
+                ig_bytes = await _fetch_instagram_reel_bytes(url)
+                if ig_bytes:
+                    try:
+                        await bot.send_video(
+                            chat_id=chat_id,
+                            video=BufferedInputFile(ig_bytes, filename="reel.mp4"),
+                            caption=caption,
+                            supports_streaming=True,
+                        )
+                        return
+                    except Exception as exc:
+                        logger.warning("IG send_video failed: %s", exc)
             err_s = err_b.decode("utf-8", errors="ignore")[:160] if err_b else ""
-            logger.debug("TikTok no output file for %s: %s", url, err_s)
+            logger.debug("Social video no output file for %s: %s", url, err_s)
             if explicit_cmd:
                 await bot.send_message(chat_id, "Не получилось вытянуть видео или слайдшоу (возможно, приватное или > 48 МБ).")
             return
