@@ -397,6 +397,26 @@ def _format_context_with_budget(
     return "\n".join(formatted)
 
 
+def _format_msg_runs(
+    msgs: list[dict[str, Any]], indent: str = "", max_chars: int = 320
+) -> list[str]:
+    """Merge consecutive messages from the same author and trim long copypastas."""
+    runs: list[tuple[str, list[str]]] = []
+    for m in msgs:
+        uname = str(m.get("username") or "Аноним")
+        txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()
+        if not txt:
+            continue
+        if len(txt) > max_chars:
+            cut = txt[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+            txt = (cut or txt[:max_chars]) + "…"
+        if runs and runs[-1][0] == uname and sum(len(x) + 3 for x in runs[-1][1]) + len(txt) <= 450:
+            runs[-1][1].append(txt)
+        else:
+            runs.append((uname, [txt]))
+    return [f"{indent}{uname}: {' / '.join(parts)}" for uname, parts in runs]
+
+
 def _format_disentangled_chat(
     messages: list[dict[str, Any]], active_author: str = ""
 ) -> str:
@@ -406,7 +426,7 @@ def _format_disentangled_chat(
     n = len(messages)
     has_ids = any(int(m.get("tg_msg_id") or 0) > 0 for m in messages)
     if not has_ids or n < 4:
-        return "\n".join(f"{m['username']}: {m['text']}" for m in messages)
+        return "\n".join(_format_msg_runs(messages))
 
     parent = list(range(n))
 
@@ -453,7 +473,7 @@ def _format_disentangled_chat(
     # Collapse singleton threads (<2 msgs without replies) into a single background bucket if many exist
     threads: list[list[int]] = sorted(groups.values(), key=lambda g: g[-1])
     if len(threads) <= 1:
-        return "\n".join(f"{m['username']}: {m['text']}" for m in messages)
+        return "\n".join(_format_msg_runs(messages))
 
     # Identify active thread (last thread containing active_author, or the latest thread)
     active_idx = len(threads) - 1
@@ -464,13 +484,13 @@ def _format_disentangled_chat(
                 active_idx = idx
                 break
 
-    active_lines = [f"{messages[i]['username']}: {messages[i]['text']}" for i in threads[active_idx]]
+    active_lines = _format_msg_runs([messages[i] for i in threads[active_idx]])
     other_blocks: list[str] = []
     t_num = 1
     for idx, idxs in enumerate(threads):
         if idx == active_idx:
             continue
-        lines = [f"  {messages[i]['username']}: {messages[i]['text']}" for i in idxs]
+        lines = _format_msg_runs([messages[i] for i in idxs], indent="  ")
         other_blocks.append(f"[Ветка #{t_num}]\n" + "\n".join(lines))
         t_num += 1
 
@@ -1764,6 +1784,7 @@ class TribunalBrain:
                 can_hedge = (
                     not background
                     and bool(primary_or)
+                    and primary_or.endswith(":free")
                     and bool(self.groq_api_key)
                     and (ignore_cooldown or not self._is_cooled_down(primary_or))
                     and (ignore_cooldown or not self._is_cooled_down(self.groq_model))
