@@ -2133,7 +2133,7 @@ async def _refresh_user_memory_bg(
         )
         if updated and updated != existing:
             await db.set_user_memory(chat_id, user_id, updated)
-            for raw_line in updated.splitlines():
+            for raw_line in re.split(r"[\n•]+", updated):
                 fact_item = raw_line.strip().lstrip("•-* ").strip()
                 if len(fact_item) >= 8:
                     fvec = await brain.embed_text(fact_item)
@@ -3770,7 +3770,7 @@ async def _refresh_user_memory_bg(
         )
         if updated and updated != existing:
             await db.set_user_memory(chat_id, user_id, updated)
-            for raw_line in updated.splitlines():
+            for raw_line in re.split(r"[\n•]+", updated):
                 fact_item = raw_line.strip().lstrip("•-* ").strip()
                 if len(fact_item) >= 8:
                     fvec = await brain.embed_text(fact_item)

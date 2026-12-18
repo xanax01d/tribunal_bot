@@ -3688,7 +3688,12 @@ class Database:
         vec: Optional[list[float]] = None,
     ) -> bool:
         """Archive a durable user fact with optional embedding vector, deduplicating exact matches."""
-        clean = (fact_text or "").strip().lstrip("•-* ").strip()[:240]
+        raw_clean = (fact_text or "").strip().lstrip("•-* ").strip()
+        if len(raw_clean) > 600:
+            cut = raw_clean[:600].rsplit(" ", 1)[0].rstrip(" ,;:-")
+            clean = (cut or raw_clean[:600]) + "…"
+        else:
+            clean = raw_clean
         if len(clean) < 5:
             return False
         cur = await self.conn.execute(
