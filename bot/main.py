@@ -18,7 +18,7 @@ from aiogram.types import (
 
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
-from bot.config import load_settings
+from bot.config import ROOT_USER_IDS, load_settings
 from bot.db import Database
 from bot.handlers import assistant, chaos, council, court, fun, games, roast
 from bot.handlers.court import restore_chat_tag
@@ -202,6 +202,23 @@ async def main() -> None:
     await brain.attach_and_load_stats(db)
 
     bot = Bot(token=settings.bot_token)
+
+    async def _alert_credits_exhausted(model_name: str) -> None:
+        if not ROOT_USER_IDS:
+            return
+        text = (
+            f"⚠️ <b>OpenRouter: закончился баланс (402)</b>\n"
+            f"Модель <code>{html.escape(model_name)}</code> отправлена в 6ч кулдаун, "
+            f"бот перешёл на бесплатный резерв."
+        )
+        for uid in ROOT_USER_IDS:
+            try:
+                await bot.send_message(uid, text, parse_mode="HTML")
+            except Exception as exc:
+                logging.warning("Failed to send 402 alert to %s: %s", uid, exc)
+
+    brain.set_credits_alert_callback(_alert_credits_exhausted)
+
     dp = Dispatcher()
     dp["db"] = db
     dp["brain"] = brain

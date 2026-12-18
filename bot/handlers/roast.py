@@ -2376,11 +2376,17 @@ async def cmd_status(
         if last_err > last_ok and last_err > 0:
             ago = max(1, int((time.time() - last_err) // 60))
             low_msg = last_msg.lower()
-            if "429" in low_msg or "rate limit" in low_msg:
+            if "402" in low_msg or "insufficient credits" in low_msg or "more credits" in low_msg:
+                reason = "402 нет баланса"
+                icon = "🔴"
+            elif "429" in low_msg or "rate limit" in low_msg:
                 reason = "429 лимит"
                 icon = "🟠"
             elif "404" in low_msg or "unavailable for free" in low_msg:
                 reason = "404 недоступна"
+                icon = "🔴"
+            elif "502" in low_msg or "503" in low_msg or "bad gateway" in low_msg:
+                reason = "502/503 шлюз"
                 icon = "🔴"
             elif "timeout" in low_msg or "таймаут" in low_msg:
                 reason = "таймаут"
@@ -2423,6 +2429,15 @@ async def cmd_status(
     truncs = int(rep.get("truncations", 0))
     rag_indexed, rag_total = await db.get_embedding_stats(chat_id)
 
+    balance_line = ""
+    if message.chat.type == "private" and message.from_user and is_root_user(message.from_user.id):
+        cr = await brain.get_openrouter_credits()
+        if cr is not None:
+            balance_line = (
+                f"\n💳 <b>Баланс OpenRouter:</b> <b>${cr['remaining']:.3f}</b> "
+                f"(потрачено ${cr['used']:.4f} из ${cr['total']:.2f})"
+            )
+
     ping_block = ("\n\n<b>Живой пинг:</b>\n" + "\n".join(ping_lines)) if ping_lines else "\n\n<i>Для живой проверки квот: <code>/статус тест</code></i>"
 
     await message.reply(
@@ -2431,8 +2446,30 @@ async def cmd_status(
         f"🗄 <b>БД:</b> {db_ms} мс ({db_size_kb} КБ) | 💬 Сообщ. (24ч): {msg_cnt}\n"
         f"🏦 <b>Общак:</b> {treasury} б. | 🗣 <b>Болталка:</b> {'ВКЛ' if chatter_on else 'ВЫКЛ'}\n"
         f"📊 <b>Качество LLM:</b> запр. {total_req} | фолбэк {fb_uses} ({fb_pct}%) | hedge {hedged_wins} | обрыв {truncs}\n"
-        f"🧬 <b>RAG-индекс:</b> {rag_indexed}/{rag_total} сообщ.\n\n"
+        f"🧬 <b>RAG-индекс:</b> {rag_indexed}/{rag_total} сообщ.{balance_line}\n\n"
         f"🧠 <b>Нейронки и лимиты:</b>\n{models_block}{ping_block}",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("баланс", "balance"))
+async def cmd_openrouter_balance(message: Message, brain: TribunalBrain) -> None:
+    """Show OpenRouter credit balance only in private chat to root users."""
+    if message.chat.type != "private":
+        await message.reply("🔒 Баланс OpenRouter показываю только в личке с ботом.")
+        return
+    if not message.from_user or not is_root_user(message.from_user.id):
+        await message.reply("⛔ Только для владельца бота.")
+        return
+    cr = await brain.get_openrouter_credits()
+    if cr is None:
+        await message.reply("⚠️ Не удалось получить баланс OpenRouter (ключ не задан или API недоступен).")
+        return
+    await message.reply(
+        f"💳 <b>OpenRouter баланс</b>\n"
+        f"• Остаток: <b>${cr['remaining']:.3f}</b>\n"
+        f"• Потрачено: <b>${cr['used']:.4f}</b>\n"
+        f"• Всего пополнено: <b>${cr['total']:.2f}</b>",
         parse_mode="HTML",
     )
 

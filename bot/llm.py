@@ -359,7 +359,17 @@ def _classify_llm_error(exc: Exception) -> str:
     msg = str(exc).lower()
     if any(
         tok in msg
-        for tok in ("429", "too many", "exceeded your current quota", "resource_exhausted", "rate limit")
+        for tok in (
+            "402",
+            "insufficient credits",
+            "more credits",
+            "payment required",
+            "429",
+            "too many",
+            "exceeded your current quota",
+            "resource_exhausted",
+            "rate limit",
+        )
     ):
         return "quota"
     if any(
@@ -978,6 +988,13 @@ class TribunalBrain:
         self._url_cache: dict[str, tuple[float, str]] = {}
         self._web_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
         self._last_live_reply_at: float = 0.0
+        self._last_credits_alert_at: float = 0.0
+        self._credits_alert_cb: Optional[Callable[[str], Awaitable[None]]] = None
+
+    def set_credits_alert_callback(
+        self, cb: Optional[Callable[[str], Awaitable[None]]]
+    ) -> None:
+        self._credits_alert_cb = cb
 
     def can_run_background(self, quiet_sec: float = 12.0) -> bool:
         """Yield LLM quota to live user replies right after recent chat activity."""
@@ -1013,7 +1030,21 @@ class TribunalBrain:
 
     def _record_err(self, model_name: str, msg: str) -> None:
         low = (msg or "").lower()
-        if "404" in low or "unavailable for free" in low or "not found" in low:
+        if any(
+            code in low
+            for code in ("402", "insufficient credits", "more credits", "payment required")
+        ):
+            self._model_cooldowns[model_name] = time.monotonic() + 21600.0
+            now_mono = time.monotonic()
+            if self._credits_alert_cb and (
+                self._last_credits_alert_at <= 0.0 or now_mono - self._last_credits_alert_at >= 21600.0
+            ):
+                self._last_credits_alert_at = now_mono
+                try:
+                    asyncio.get_running_loop().create_task(self._credits_alert_cb(model_name))
+                except RuntimeError:
+                    pass
+        elif "404" in low or "unavailable for free" in low or "not found" in low:
             self._model_cooldowns[model_name] = time.monotonic() + 21600.0
         elif "per-day" in low or "daily limit" in low:
             self._model_cooldowns[model_name] = time.monotonic() + 3600.0
@@ -1023,9 +1054,9 @@ class TribunalBrain:
         ):
             self._model_cooldowns[model_name] = time.monotonic() + 900.0
         elif not low.strip() or any(
-            code in low for code in ("502", "503", "504", "unavailable", "timeout")
+            code in low for code in ("502", "503", "504", "bad gateway", "unavailable", "timeout")
         ):
-            self._model_cooldowns[model_name] = time.monotonic() + 60.0
+            self._model_cooldowns[model_name] = time.monotonic() + 120.0
         st = self.model_stats.setdefault(
             model_name, {"ok": 0, "err": 0, "last_ok": 0.0, "last_err": 0.0, "last_msg": ""}
         )
@@ -1193,6 +1224,34 @@ class TribunalBrain:
                 if until > time.monotonic()
             },
         }
+
+    async def get_openrouter_credits(self) -> Optional[dict[str, float]]:
+        """Fetch OpenRouter credit balance and usage for private admin view."""
+        if not self.openrouter_api_key:
+            return None
+        try:
+            session = await self._get_session()
+            async with session.get(
+                "https://openrouter.ai/api/v1/credits",
+                headers={"Authorization": f"Bearer {self.openrouter_api_key}"},
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                payload = await resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                return None
+            total = float(data.get("total_credits") or 0.0)
+            used = float(data.get("total_usage") or 0.0)
+            return {
+                "total": total,
+                "used": used,
+                "remaining": max(0.0, total - used),
+            }
+        except Exception as exc:
+            logger.debug("Failed to fetch OpenRouter credits: %s", exc)
+            return None
 
     async def ping_models(self) -> list[tuple[str, bool, str]]:
         """Run a tiny live check on primary Gemini and Groq models."""
