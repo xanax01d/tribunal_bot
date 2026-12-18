@@ -909,18 +909,17 @@ class TribunalBrain:
     """Generates court accusations, BS translations, and polygraph roasts."""
 
     FALLBACK_MODELS = (
-        "gemini-2.5-flash",
-        "gemma-4-31b-it",
         "gemini-flash-latest",
-        "gemini-2.5-flash-lite",
+        "gemma-4-31b-it",
     )
     GROQ_FALLBACK_MODELS = ("openai/gpt-oss-20b",)
     OPENROUTER_FALLBACK_MODELS = (
-        "meta/muse-ember-1.1:free",
-        "nvidia/nemotron-3.5-super-vl:free",
+        "z-ai/glm-5.3:free",
+        "nvidia/nemotron-3.5-lightning:free",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "google/gemma-4-31b-it:free",
         "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3.5-super-vl:free",
     )
 
     def __init__(
@@ -931,7 +930,7 @@ class TribunalBrain:
         groq_api_key: str = "",
         groq_model: str = "openai/gpt-oss-120b",
         openrouter_api_key: str = "",
-        openrouter_model: str = "meta/muse-ember-1.1:free",
+        openrouter_model: str = "z-ai/glm-5.3:free",
     ) -> None:
         self.api_keys: list[str] = [k.strip() for k in api_key.split(",") if k.strip()]
         self.api_key = self.api_keys[0] if self.api_keys else ""
@@ -943,7 +942,7 @@ class TribunalBrain:
         self._groq_idx: int = 0
         self.groq_model = groq_model
         self.openrouter_api_key = openrouter_api_key
-        self.openrouter_model = openrouter_model or "meta/muse-ember-1.1:free"
+        self.openrouter_model = openrouter_model or "z-ai/glm-5.3:free"
         self.started_at: float = time.time()
         self.model_stats: dict[str, dict[str, Any]] = {}
         self._model_cooldowns: dict[str, float] = {}
@@ -994,7 +993,9 @@ class TribunalBrain:
 
     def _record_err(self, model_name: str, msg: str) -> None:
         low = (msg or "").lower()
-        if "per-day" in low or "daily limit" in low:
+        if "404" in low or "unavailable for free" in low or "not found" in low:
+            self._model_cooldowns[model_name] = time.monotonic() + 21600.0
+        elif "per-day" in low or "daily limit" in low:
             self._model_cooldowns[model_name] = time.monotonic() + 3600.0
         elif any(
             code in low
@@ -1002,7 +1003,7 @@ class TribunalBrain:
         ):
             self._model_cooldowns[model_name] = time.monotonic() + 900.0
         elif not low.strip() or any(
-            code in low for code in ("404", "502", "503", "504", "unavailable", "timeout")
+            code in low for code in ("502", "503", "504", "unavailable", "timeout")
         ):
             self._model_cooldowns[model_name] = time.monotonic() + 60.0
         st = self.model_stats.setdefault(
@@ -1023,15 +1024,15 @@ class TribunalBrain:
         if not arg:
             return False, "Укажи модель или алиас."
         aliases = {
-            "meta": "meta/muse-ember-1.1:free",
-            "мета": "meta/muse-ember-1.1:free",
+            "glm": "z-ai/glm-5.3:free",
+            "lightning": "nvidia/nemotron-3.5-lightning:free",
             "nemotron": "nvidia/nemotron-3.5-super-vl:free",
             "gemma": "google/gemma-4-31b-it:free",
             "gpt-oss": "openai/gpt-oss-120b",
             "groq": "openai/gpt-oss-120b",
             "gemini": "gemini-3-flash-preview",
-            "default": "meta/muse-ember-1.1:free",
-            "сброс": "meta/muse-ember-1.1:free",
+            "default": "z-ai/glm-5.3:free",
+            "сброс": "z-ai/glm-5.3:free",
         }
         target = aliases.get(arg.lower(), arg)
         if target.startswith(("gemini-", "gemma-")) and "/" not in target:

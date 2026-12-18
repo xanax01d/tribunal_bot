@@ -2375,8 +2375,22 @@ async def cmd_status(
         cd_str = f" ⏳{cd_sec}с" if cd_sec > 0 else ""
         if last_err > last_ok and last_err > 0:
             ago = max(1, int((time.time() - last_err) // 60))
-            reason = "429" if "429" in last_msg else last_msg[:30]
-            icon = "🟠" if "429" in last_msg else "🔴"
+            low_msg = last_msg.lower()
+            if "429" in low_msg or "rate limit" in low_msg:
+                reason = "429 лимит"
+                icon = "🟠"
+            elif "404" in low_msg or "unavailable for free" in low_msg:
+                reason = "404 недоступна"
+                icon = "🔴"
+            elif "timeout" in low_msg or "таймаут" in low_msg:
+                reason = "таймаут"
+                icon = "🔴"
+            elif last_msg.strip():
+                reason = last_msg.strip()[:28]
+                icon = "🔴"
+            else:
+                reason = "сбой"
+                icon = "🔴"
             return f"  {icon} <code>{html.escape(m)}</code> — {ok_cnt}/{err_cnt}{avg_str}{cd_str} ({html.escape(reason)}, {ago}м)"
         return f"  🟢 <code>{html.escape(m)}</code> — {ok_cnt}/{err_cnt}{avg_str}{cd_str}"
 
