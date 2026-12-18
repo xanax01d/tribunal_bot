@@ -5252,7 +5252,7 @@ async def _flush_coalesced_ping(chat_id: int) -> None:
                 quoted_author=quoted_author,
                 quoted_text=quoted_text,
                 memory_facts=memory_facts,
-                other_memories="\n\n".join(merged_other_mem[: (8 if is_global_mem_query else 3)]),
+                other_memories="\n\n".join(merged_other_mem[: (6 if is_global_mem_query else 2)]),
                 chat_summary=await batch.db.get_chat_rolling_summary(chat_id),
                 recent_bot_replies=recent_bot_replies,
                 rag_snippets=rag_snippets,

@@ -1786,11 +1786,12 @@ class TribunalBrain:
         if not self.api_key and not self.groq_api_key and not self.openrouter_api_key:
             raise RuntimeError("No LLM API keys configured")
         effective_temp = (0.45 if heavy else None) if temperature is None else temperature
-        system_prompt = (
-            system_prompt
-            + self._GLOBAL_STYLE_RULE
-            + kindness_style_rule(get_chat_kindness())
-        )
+        if not background:
+            system_prompt = (
+                system_prompt
+                + self._GLOBAL_STYLE_RULE
+                + kindness_style_rule(get_chat_kindness())
+            )
 
         self._total_requests += 1
         session = await self._get_session()
@@ -3895,13 +3896,33 @@ class TribunalBrain:
     ) -> str:
         """Reply naturally when mentioned or replied to in chat."""
         self._last_live_reply_at = time.monotonic()
-        # Dynamic context budget: shrink recent chatter when grounded with URL/web/RAG
+        # Dynamic context budget: shrink recent chatter on trivial pings or when grounded with URL/web/RAG
         has_grounding = bool(url_context or web_context)
-        ctx_limit = 12 if has_grounding else (18 if rag_snippets else 25)
+        clean_u = re.sub(r"@\S+", "", user_text or "").strip()
+        has_mem_cue = bool(
+            re.search(
+                r"[?]|кто|что|где|когда|почему|зачем|помнишь|расскажи|досье|факт|истори|вчера|раньше",
+                clean_u,
+                flags=re.I,
+            )
+        )
+        is_trivial_ping = (
+            not has_grounding
+            and not quoted_text
+            and not reply_thread
+            and not has_mem_cue
+            and len(clean_u) <= 28
+            and len(clean_u.split()) <= 4
+        )
+        ctx_limit = 10 if is_trivial_ping else (12 if has_grounding else (18 if rag_snippets else 25))
         ctx_slice = context_messages[-ctx_limit:]
         chat_block = _format_disentangled_chat(ctx_slice, active_author=author_name)
         chat_texts_set = {(m.get("text") or "").strip() for m in ctx_slice}
-        dedup_quotes = [q for q in author_quotes if q.strip() not in chat_texts_set][:6]
+        dedup_quotes = (
+            []
+            if is_trivial_ping
+            else [q for q in author_quotes if q.strip() not in chat_texts_set][:6]
+        )
         quotes_block = "\n".join(f'- "{q}"' for q in dedup_quotes) or "Нет архивных цитат."
         reply_ctx = (
             f"Твоё предыдущее сообщение (в нём ты мог обращаться к ДРУГОМУ участнику — НЕ переноси имя из этого текста на {author_name}!): \"{replied_bot_text[:300]}\"\n"
@@ -3935,8 +3956,8 @@ class TribunalBrain:
         )
         if user_relations:
             mem_block += f"Связи {author_name} в этом чате (с кем кентуется/спорит):\n{user_relations}\n\n"
-        if other_memories:
-            mem_block += f"Справка про других упомянутых участников (НЕ путай их с {author_name}!):\n{other_memories}\n\n"
+        if other_memories and not is_trivial_ping:
+            mem_block += f"Справка про других упомянутых участников (НЕ путай их с {author_name}!):\n{other_memories[:900]}\n\n"
         if active_nickname:
             mem_block += f"Закреплённая кличка/погоняло {author_name}: «{active_nickname}» (можешь органично подкалывать этим прозвищем).\n\n"
         if followup_events:
@@ -3951,7 +3972,7 @@ class TribunalBrain:
             if chat_summary
             else ""
         )
-        if chat_glossary:
+        if chat_glossary and not is_trivial_ping:
             sum_block += f"Локальный лор, мемы и сленг этого чата:\n{chat_glossary}\n\n"
         anti_echo_items = [
             f'- "{r[:180].strip()}"'
@@ -3966,7 +3987,7 @@ class TribunalBrain:
             else ""
         )
         rag_lines: list[str] = []
-        for s in (rag_snippets or [])[:4]:
+        for s in ([] if is_trivial_ping else (rag_snippets or [])[:4]):
             raw_t = (s.get("text") or "").strip()
             if not raw_t or raw_t in chat_texts_set:
                 continue
