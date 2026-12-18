@@ -1439,7 +1439,7 @@ class TribunalBrain:
         )
         usr_p = f"Объект: {label}\nТекущий текст:\n{s}"
         try:
-            data = await self._ask_json(sys_p, usr_p, temperature=0.35)
+            data = await self._ask_json(sys_p, usr_p, temperature=0.35, background=True)
             out = _as_text(data.get("text"))
             if out and len(out) <= max_chars + 40:
                 return out[:max_chars]
@@ -1702,6 +1702,7 @@ class TribunalBrain:
         *,
         temperature: Optional[float] = None,
         heavy: bool = False,
+        background: bool = False,
     ) -> dict[str, Any]:
         if not self.api_key and not self.groq_api_key and not self.openrouter_api_key:
             raise RuntimeError("No LLM API keys configured")
@@ -1717,10 +1718,42 @@ class TribunalBrain:
         last_exc: Optional[Exception] = None
         hedge_delay_sec = 3.5
 
+        async def _run_groq_chain(ignore_cooldown: bool) -> Optional[dict[str, Any]]:
+            nonlocal last_exc
+            if not self.groq_api_key:
+                return None
+            groq_chain = [self.groq_model] + [
+                m for m in self.GROQ_FALLBACK_MODELS if m != self.groq_model
+            ]
+            for idx_gq, model_name in enumerate(groq_chain):
+                if not ignore_cooldown and self._is_cooled_down(model_name):
+                    continue
+                t0 = time.monotonic()
+                try:
+                    res = await self._call_groq_model(
+                        session, model_name, system_prompt, user_prompt, temperature=effective_temp
+                    )
+                    self._record_ok(model_name, latency_ms=int((time.monotonic() - t0) * 1000))
+                    if (not background and (self.openrouter_api_key or self.api_key)) or idx_gq > 0:
+                        self._fallback_uses += 1
+                    return res
+                except Exception as exc:
+                    last_exc = exc
+                    self._record_err(model_name, str(exc))
+                    logger.warning("Groq model %s failed, trying next: %s", model_name, exc)
+            return None
+
         async def _run_pass(ignore_cooldown: bool = False) -> Optional[dict[str, Any]]:
             nonlocal last_exc
+            if background:
+                gq_res = await _run_groq_chain(ignore_cooldown)
+                if gq_res is not None:
+                    return gq_res
+
             if self.openrouter_api_key:
                 or_chain = self._openrouter_chain()
+                if background:
+                    or_chain = [m for m in or_chain if m.endswith(":free")]
                 if heavy and "openai/gpt-oss-120b:free" in or_chain:
                     head = or_chain[:1]
                     rest = [m for m in or_chain[1:] if m != "openai/gpt-oss-120b:free"]
@@ -1729,7 +1762,8 @@ class TribunalBrain:
                 # Hedged parallel fallback: if primary OpenRouter takes >3.5s, race fast Groq.
                 primary_or = or_chain[0] if or_chain else ""
                 can_hedge = (
-                    bool(primary_or)
+                    not background
+                    and bool(primary_or)
                     and bool(self.groq_api_key)
                     and (ignore_cooldown or not self._is_cooled_down(primary_or))
                     and (ignore_cooldown or not self._is_cooled_down(self.groq_model))
@@ -1842,26 +1876,10 @@ class TribunalBrain:
                         if kind == "json" and self.groq_api_key:
                             break
 
-            if self.groq_api_key:
-                groq_chain = [self.groq_model] + [
-                    m for m in self.GROQ_FALLBACK_MODELS if m != self.groq_model
-                ]
-                for idx_gq, model_name in enumerate(groq_chain):
-                    if not ignore_cooldown and self._is_cooled_down(model_name):
-                        continue
-                    t0 = time.monotonic()
-                    try:
-                        res = await self._call_groq_model(
-                            session, model_name, system_prompt, user_prompt, temperature=effective_temp
-                        )
-                        self._record_ok(model_name, latency_ms=int((time.monotonic() - t0) * 1000))
-                        if self.openrouter_api_key or self.api_key or idx_gq > 0:
-                            self._fallback_uses += 1
-                        return res
-                    except Exception as exc:
-                        last_exc = exc
-                        self._record_err(model_name, str(exc))
-                        logger.warning("Groq model %s failed, trying next: %s", model_name, exc)
+            if not background:
+                gq_res = await _run_groq_chain(ignore_cooldown)
+                if gq_res is not None:
+                    return gq_res
             return None
 
         res = await _run_pass(ignore_cooldown=False)
@@ -1912,7 +1930,7 @@ class TribunalBrain:
         )
 
         try:
-            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True, background=True)
             article = str(data.get("article") or random.choice(FALLBACK_ARTICLES))[:60]
             accusation = str(data.get("accusation") or "").strip()
             shame_title = str(data.get("shame_title") or random.choice(FALLBACK_TITLES)).strip()[:16]
@@ -2283,7 +2301,7 @@ class TribunalBrain:
         )
         usr_p = f"Запрос: {q}\n\nСодержимое страницы:\n{ctx[:1800]}"
         try:
-            data = await self._ask_json(sys_p, usr_p, temperature=0.45, heavy=True)
+            data = await self._ask_json(sys_p, usr_p, temperature=0.45, heavy=True, background=True)
             out = _sanitize_llm_reply(_as_text(data.get("summary")))
             if out:
                 return out
@@ -4248,7 +4266,7 @@ class TribunalBrain:
         )
         user_prompt = f"{focus_line}Переписка чата:\n{chat_block}"
         try:
-            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True, background=True)
             instigator = _as_text(data.get("instigator"))
             sides = _as_text(data.get("sides"))
             wrong = _as_text(data.get("wrong"))
@@ -4332,7 +4350,7 @@ class TribunalBrain:
             f"Новые сообщения участника:\n{msgs_block}"
         )
         try:
-            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45)
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, background=True)
             facts = _as_text(data.get("facts")) or existing_facts
             rels = _as_text(data.get("relations")) or existing_relations
             if len(facts) >= 520:
@@ -4382,7 +4400,7 @@ class TribunalBrain:
             f"Фрагменты переписки за неделю:\n{chat_block}"
         )
         try:
-            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True, background=True)
             topics = _as_text(data.get("topics"))
             drama = _as_text(data.get("drama"))
             mvp = _as_text(data.get("mvp"))
@@ -4830,7 +4848,7 @@ class TribunalBrain:
         )
         user_prompt = f"Чат: {chat_title}\n\nПереписка ({len(messages[-120:])} сообщ.):\n{chat_block}"
         try:
-            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True, background=True)
             headline = _as_text(data.get("headline"))
             characters = _as_text(data.get("characters"))
             beef = _as_text(data.get("beef"))
@@ -4881,7 +4899,7 @@ class TribunalBrain:
             f"Свежие сообщения:\n{chat_block}"
         )
         try:
-            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True)
+            data = await self._ask_json(system_prompt, user_prompt, temperature=0.45, heavy=True, background=True)
             s = _as_text(data.get("summary")) or existing_summary
             g = _as_text(data.get("glossary")) or existing_glossary
             if len(g) >= 480:
@@ -4963,7 +4981,7 @@ class TribunalBrain:
             f"Результаты поиска:\n{ctx}"
         )
         try:
-            data = await self._ask_json(sys_p, usr_p, temperature=0.25, heavy=True)
+            data = await self._ask_json(sys_p, usr_p, temperature=0.25, heavy=True, background=True)
             ans = _sanitize_llm_reply(_as_text(data.get("answer")))
             if ans:
                 return ans
@@ -4988,7 +5006,7 @@ class TribunalBrain:
         )
         usr_p = f"Файл: {filename}\nЗапрос: {q}\n\nТекст:\n{txt[:9000]}"
         try:
-            data = await self._ask_json(sys_p, usr_p, temperature=0.25, heavy=True)
+            data = await self._ask_json(sys_p, usr_p, temperature=0.25, heavy=True, background=True)
             out = _sanitize_llm_reply(_as_text(data.get("summary")))
             if out:
                 return out
@@ -5016,7 +5034,7 @@ class TribunalBrain:
         )
         usr_p = f"Сегодня: {today}\nУчастник: {author_name}\n\nТекущие факты:\n{raw}"
         try:
-            data = await self._ask_json(sys_p, usr_p, temperature=0.2)
+            data = await self._ask_json(sys_p, usr_p, temperature=0.2, background=True)
             cleaned = _as_text(data.get("facts"))
             if cleaned:
                 return cleaned[:650]
@@ -5043,7 +5061,7 @@ class TribunalBrain:
         )
         usr_p = f"Объект: {label}\n\nТекущий текст:\n{raw}"
         try:
-            data = await self._ask_json(sys_p, usr_p, temperature=0.2)
+            data = await self._ask_json(sys_p, usr_p, temperature=0.2, background=True)
             cleaned = _as_text(data.get("text"))
             if cleaned:
                 return cleaned[:550]
