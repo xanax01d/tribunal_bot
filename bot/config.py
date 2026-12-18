@@ -78,5 +78,5 @@ def load_settings() -> Settings:
         groq_model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip(),
         db_path=os.getenv("DB_PATH", "tribunal.db").strip(),
         openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
-        openrouter_model=os.getenv("OPENROUTER_MODEL", "z-ai/glm-5.3:free").strip(),
+        openrouter_model=os.getenv("OPENROUTER_MODEL", "meta/muse-ember-1.1").strip(),
     )

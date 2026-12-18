@@ -930,7 +930,7 @@ class TribunalBrain:
         groq_api_key: str = "",
         groq_model: str = "openai/gpt-oss-120b",
         openrouter_api_key: str = "",
-        openrouter_model: str = "z-ai/glm-5.3:free",
+        openrouter_model: str = "meta/muse-ember-1.1",
     ) -> None:
         self.api_keys: list[str] = [k.strip() for k in api_key.split(",") if k.strip()]
         self.api_key = self.api_keys[0] if self.api_keys else ""
@@ -942,7 +942,7 @@ class TribunalBrain:
         self._groq_idx: int = 0
         self.groq_model = groq_model
         self.openrouter_api_key = openrouter_api_key
-        self.openrouter_model = openrouter_model or "z-ai/glm-5.3:free"
+        self.openrouter_model = openrouter_model or "meta/muse-ember-1.1"
         self.started_at: float = time.time()
         self.model_stats: dict[str, dict[str, Any]] = {}
         self._model_cooldowns: dict[str, float] = {}
@@ -1024,6 +1024,9 @@ class TribunalBrain:
         if not arg:
             return False, "Укажи модель или алиас."
         aliases = {
+            "meta": "meta/muse-ember-1.1",
+            "muse": "meta/muse-ember-1.1",
+            "ember": "meta/muse-ember-1.1",
             "glm": "z-ai/glm-5.3:free",
             "lightning": "nvidia/nemotron-3.5-lightning:free",
             "nemotron": "nvidia/nemotron-3.5-super-vl:free",
@@ -1031,15 +1034,15 @@ class TribunalBrain:
             "gpt-oss": "openai/gpt-oss-120b",
             "groq": "openai/gpt-oss-120b",
             "gemini": "gemini-3-flash-preview",
-            "default": "z-ai/glm-5.3:free",
-            "сброс": "z-ai/glm-5.3:free",
+            "default": "meta/muse-ember-1.1",
+            "сброс": "meta/muse-ember-1.1",
         }
         target = aliases.get(arg.lower(), arg)
         if target.startswith(("gemini-", "gemma-")) and "/" not in target:
             self.model = target
             self._schedule_stats_flush()
             return True, f"Gemini основная модель: {target}"
-        if ":free" in target or target in self.OPENROUTER_FALLBACK_MODELS:
+        if ":free" in target or target in self.OPENROUTER_FALLBACK_MODELS or target.startswith(("meta/", "z-ai/", "qwen/", "deepseek/", "anthropic/", "x-ai/")):
             self.openrouter_model = target
             self._schedule_stats_flush()
             return True, f"OpenRouter основная модель: {target}"
