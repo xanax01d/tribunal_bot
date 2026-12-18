@@ -2430,7 +2430,7 @@ async def cmd_status(
     rag_indexed, rag_total = await db.get_embedding_stats(chat_id)
 
     balance_line = ""
-    if message.chat.type == "private" and message.from_user and is_root_user(message.from_user.id):
+    if message.chat.type == "private" and is_root_user(message.from_user):
         cr = await brain.get_openrouter_credits()
         if cr is not None:
             balance_line = (
@@ -2452,13 +2452,13 @@ async def cmd_status(
     )
 
 
-@router.message(Command("баланс", "balance"))
+@router.message(Command("кредиты", "credits", "openrouter"))
 async def cmd_openrouter_balance(message: Message, brain: TribunalBrain) -> None:
     """Show OpenRouter credit balance only in private chat to root users."""
     if message.chat.type != "private":
         await message.reply("🔒 Баланс OpenRouter показываю только в личке с ботом.")
         return
-    if not message.from_user or not is_root_user(message.from_user.id):
+    if not is_root_user(message.from_user):
         await message.reply("⛔ Только для владельца бота.")
         return
     cr = await brain.get_openrouter_credits()
